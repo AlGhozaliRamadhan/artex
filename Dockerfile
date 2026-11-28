@@ -246,6 +246,14 @@ RUN set -eux; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       printf '\nmodules:\n  gowitness:\n    chrome_path: /usr/bin/chromium\n' >> /root/.config/bbot/bbot.yml; \
     fi; \
+    retire_url="https://raw.githubusercontent.com/RetireJS/retire.js/master/repository/jsrepository-v4.json"; \
+    retire_cache="/root/.bbot/cache/$(printf '%s' "$retire_url" | sha1sum | cut -d' ' -f1)"; \
+    mkdir -p /root/.bbot/cache; \
+    for i in 1 2 3 4 5; do \
+      curl -fsSL --max-time 120 "$retire_url" -o "$retire_cache" && break; \
+      echo "retire.js repository download failed, retrying ($i/5)"; \
+      sleep 5; \
+    done; \
     bbot --version >/dev/null; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
@@ -292,6 +300,13 @@ RUN chmod +x /app/artex /app/start.sh && mkdir -p -m 0700 /app/keys \
 # when the container runs without docker-compose.yml's no-new-privileges.
 RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 COPY skills/ /app/skills/
+# Normalise the skill tree's modes. A build context on a filesystem that reports
+# 0777 for everything (DrvFs under WSL, some Windows/macOS mounts) would otherwise
+# ship a world-writable skill tree, and the startup agent-isolation self-test
+# refuses to start: "an agent process can change the skill entry ... it is
+# writable by others". Directories 0755, files 0644: no skill needs an exec bit.
+RUN find /app/skills -type d -exec chmod 0755 {} + \
+    && find /app/skills -type f -exec chmod 0644 {} +
 # persistence points: data/ (traffic index, task files, transcripts) and keys/ (jwt.key, secret.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]
 EXPOSE 8787 8788

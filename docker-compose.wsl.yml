@@ -1,0 +1,50 @@
+# WSL + Docker Engine override.
+#
+# Windows runs 9router on 127.0.0.1:20128. WSL is in mirrored networking mode
+# (.wslconfig: networkingMode=mirrored), so 127.0.0.1 is shared with Windows.
+# Running both services in the WSL network namespace means the container sees
+# that same 127.0.0.1: no host.docker.internal, no separate bridge IP.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.wsl.yml up -d --build
+#
+# The base file's published ports are dropped here (host network publishes
+# directly). ARTEX still listens on 127.0.0.1:8787 only, so nothing is exposed
+# to the LAN.
+#
+# Runtime state lives on the WSL ext4 filesystem (/srv/artex), not in the
+# checkout. The checkout is on DrvFs (/mnt/d/...), which mounts 0777 and
+# ignores chmod, so a bind mount from there is world-writable and the startup
+# agent-isolation self-test refuses to start:
+#   "Bash can create files in /app/data" / "/app/keys" / "/app/skills"
+# /srv/artex is created by setup with root-owned 0755/0700 modes. skills/ is
+# therefore taken from the image; edit it and rebuild, or copy it to
+# /srv/artex/skills and add a bind mount there.
+services:
+  postgres:
+    network_mode: host
+    ports: !reset []
+    # Loopback only, so the database is not reachable from the LAN.
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+    volumes:
+      # On a fresh pgdata volume this rewrites pg_hba.conf so loopback
+      # connections need the password too; see the script for why.
+      - ./docker/wsl/pg-hba-scram.sh:/docker-entrypoint-initdb.d/zz-pg-hba-scram.sh:ro
+
+  artex:
+    build:
+      # Build steps (go mod download, npm ci, GitHub releases) run in the WSL
+      # network namespace. The Docker bridge was timing out against some CDNs.
+      network: host
+    network_mode: host
+    ports: !reset []
+    # The image's CMD uses ":8787" (all interfaces). Host networking would
+    # publish that on the mirrored LAN IP, so bind loopback explicitly.
+    command: ["-addr", "127.0.0.1:8787", "-proxy", "127.0.0.1:8788"]
+    environment:
+      ARTEX_PG_HOST: 127.0.0.1
+      ARTEX_PG_PORT: "5432"
+    volumes: !override
+      # Root-owned directories on ext4, so the isolation self-test sees modes
+      # that actually mean something. Back these up instead of ./data, ./keys.
+      - /srv/artex/data:/app/data
+      - /srv/artex/keys:/app/keys
