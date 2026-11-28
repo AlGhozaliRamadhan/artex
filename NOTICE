@@ -1,0 +1,26 @@
+ARTEX — modified version
+========================
+
+This repository is a modified version of ARTEX, originally published at
+https://github.com/BaaRai/ARTEX and licensed under the GNU Affero General
+Public License, version 3. The LICENSE file is retained unmodified and applies
+to this repository as a whole. Copyright in the original work remains with its
+authors.
+
+Modifications by AlGhozaliRamadhan, first made 2026-11-28:
+
+  * Docker/WSL deployment: docker-compose.wsl.yml (host networking for mirrored
+    WSL networking, loopback-only binds, runtime state on ext4 under /srv/artex
+    so the isolation self-test sees real file modes) and
+    docker/wsl/pg-hba-scram.sh, the pg_hba init script it mounts.
+  * Dockerfile: retry the bbot retire.js repository download at build time, and
+    normalise the shipped skill tree to 0755/0644 so the startup agent-isolation
+    self-test passes when the build context is on DrvFs.
+  * LLM retry policy: treat a recoverable free-tier/rolling usage window as a
+    waitable condition with a long backoff ladder instead of failing fast
+    (agent/provider.go, server/task_llm.go, with tests).
+  * Removed three stale php2shell POC verifier scripts.
+
+Every change is visible in the git history. This notice exists to satisfy
+AGPL-3.0 section 5, which requires modified versions to carry prominent notices
+stating that they were modified and giving a relevant date.
