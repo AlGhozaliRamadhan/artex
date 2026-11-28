@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -21,6 +22,33 @@ func TestResolveRetryUnconfigured(t *testing.T) {
 	}
 	if d := backoff(1); d != time.Second {
 		t.Fatalf("backoff(1)=%v, want 1s (the default ladder)", d)
+	}
+}
+
+// A recoverable usage window (free tier / RPM) is waited out on a long ladder.
+// The sub-second jitter ladder always expires inside a window measured in
+// minutes, which is what turned a temporary 429 into a hard model_error.
+func TestSameProviderAttemptPolicyQuotaWindow(t *testing.T) {
+	windowErr := fmt.Errorf(`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
+	retries, backoff := sameProviderAttemptPolicy(sameProviderStreamRetries, sameProviderRetryBackoff, 0, windowErr)
+	if retries != quotaWindowRetries {
+		t.Fatalf("retries=%d, want %d", retries, quotaWindowRetries)
+	}
+	if backoff != 30*time.Second {
+		t.Fatalf("backoff(0)=%v, want 30s", backoff)
+	}
+	if got := quotaWindowBackoff(10); got != 5*time.Minute {
+		t.Fatalf("quotaWindowBackoff cap=%v, want 5m", got)
+	}
+
+	// A plain transient failure keeps the configured policy untouched.
+	jitter := fmt.Errorf("openai: status 500: internal server error")
+	retries, backoff = sameProviderAttemptPolicy(sameProviderStreamRetries, sameProviderRetryBackoff, 1, jitter)
+	if retries != sameProviderStreamRetries {
+		t.Fatalf("retries=%d, want the configured %d", retries, sameProviderStreamRetries)
+	}
+	if backoff != time.Second {
+		t.Fatalf("backoff(1)=%v, want the default 1s ladder", backoff)
 	}
 }
 

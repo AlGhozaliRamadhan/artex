@@ -377,15 +377,16 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			if hooks.recordHealth != nil {
 				hooks.recordHealth(ctx, selection.healthProfileID, false, false, callErr)
 			}
-			if callErr != nil && ctx.Err() == nil &&
-				attempt < retries && isRetryableStreamError(callErr) {
-				backoff := backoffOf(attempt)
-				log.Printf("[task-llm] task %s non-streaming call failed, retrying on the same provider after %v (%d/%d): %v",
-					taskID, backoff, attempt+1, retries, callErr)
-				if sleepCtx(ctx, backoff) {
-					return llm.Message{}, "", total, ctx.Err() // cancelled during backoff → stop
+			if callErr != nil && ctx.Err() == nil && isRetryableStreamError(callErr) {
+				limit, backoff := sameProviderAttemptPolicy(retries, backoffOf, attempt, callErr)
+				if attempt < limit {
+					log.Printf("[task-llm] task %s non-streaming call failed, retrying on the same provider after %v (%d/%d): %v",
+						taskID, backoff, attempt+1, limit, callErr)
+					if sleepCtx(ctx, backoff) {
+						return llm.Message{}, "", total, ctx.Err() // cancelled during backoff → stop
+					}
+					continue
 				}
-				continue
 			}
 			break
 		}
@@ -513,16 +514,17 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					}
 					pending = nil
 				}
-				if streamErr != nil && !committed && ctx.Err() == nil &&
-					attempt < retries && isRetryableStreamError(streamErr) {
-					backoff := backoffOf(attempt)
-					log.Printf("[task-llm] task %s pre-commit stream failure, retrying on the same provider after %v (%d/%d): %v",
-						taskID, backoff, attempt+1, retries, streamErr)
-					if sleepCtx(ctx, backoff) {
-						yield(llm.StreamEvent{}, ctx.Err()) // cancelled during backoff → stop
-						return
+				if streamErr != nil && !committed && ctx.Err() == nil && isRetryableStreamError(streamErr) {
+					limit, backoff := sameProviderAttemptPolicy(retries, backoffOf, attempt, streamErr)
+					if attempt < limit {
+						log.Printf("[task-llm] task %s pre-commit stream failure, retrying on the same provider after %v (%d/%d): %v",
+							taskID, backoff, attempt+1, limit, streamErr)
+						if sleepCtx(ctx, backoff) {
+							yield(llm.StreamEvent{}, ctx.Err()) // cancelled during backoff → stop
+							return
+						}
+						continue
 					}
-					continue
 				}
 				break
 			}
@@ -629,6 +631,29 @@ const sameProviderStreamRetries = 2
 // smaller cap so worker wrap-up/cancellation responsiveness is not dragged out. Exposed as variables so tests can zero the backoff.
 var sameProviderRetryBackoff = func(attempt int) time.Duration {
 	return min(500*time.Millisecond*(1<<attempt), 4*time.Second)
+}
+
+// A recoverable usage window (a free tier's rolling limit, a per-minute quota,
+// an ordinary rate limit) is measured in minutes. The default same-provider
+// ladder finishes in about 1.5s — always inside the window — so a temporary
+// limit becomes a hard model_error and the intent dies having produced nothing.
+// Wait the window out instead, on a long capped ladder. Pause/kill still break
+// out immediately through sleepCtx.
+const quotaWindowRetries = 4
+
+var quotaWindowBackoff = func(attempt int) time.Duration {
+	return min(30*time.Second*(1<<attempt), 5*time.Minute) // 30s, 1m, 2m, 4m
+}
+
+// sameProviderAttemptPolicy resolves the retry budget and the wait before one
+// failed attempt is replayed on the same provider. A recoverable usage window
+// gets the long ladder (and at least quotaWindowRetries attempts); every other
+// transient failure keeps the configured jitter policy unchanged.
+func sameProviderAttemptPolicy(configured int, backoffOf func(int) time.Duration, attempt int, err error) (int, time.Duration) {
+	if agent.IsQuotaWindowMessage(err.Error()) {
+		return max(configured, quotaWindowRetries), quotaWindowBackoff(attempt)
+	}
+	return configured, backoffOf(attempt)
 }
 
 // sameProviderRetryPolicy resolves which same-provider retry parameters this call

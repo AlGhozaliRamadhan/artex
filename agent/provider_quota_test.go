@@ -54,6 +54,41 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 	}
 }
 
+// The OpenCode free tier reports a rolling usage window as 429
+// FreeUsageLimitError. It is recoverable, so it must not be mistaken for a
+// depleted balance, and it must be recognized as a window the caller can wait out.
+func TestIsQuotaWindowMessage(t *testing.T) {
+	t.Parallel()
+	positive := []string{
+		`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`,
+		`status 429: rate limit exceeded`,
+		`too many requests per minute`,
+		`RESOURCE_EXHAUSTED: TPM quota exceeded`,
+		`quota exceeded for quota metric GenerateRequestsPerMinutePerProjectPerBaseModel`,
+	}
+	for _, message := range positive {
+		if !IsQuotaWindowMessage(message) {
+			t.Errorf("expected usage-window classification for %q", message)
+		}
+		if IsQuotaExhaustedMessage(message) {
+			t.Errorf("usage window must not be classified as permanent exhaustion: %q", message)
+		}
+	}
+
+	negative := []string{
+		`{"error":{"code":"insufficient_quota"}}`,
+		`billing_hard_limit_reached`,
+		`status 401: invalid api key`,
+		`status 500: internal server error`,
+		`context length exceeded`,
+	}
+	for _, message := range negative {
+		if IsQuotaWindowMessage(message) {
+			t.Errorf("unexpected usage-window classification for %q", message)
+		}
+	}
+}
+
 func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

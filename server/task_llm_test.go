@@ -54,12 +54,18 @@ func accumulateStreamForTest(ctx context.Context, stream func(context.Context, l
 	return acc.Message(), acc.StopReason, acc.Usage, nil
 }
 
-// withZeroRetryBackoff sets the same-provider retry backoff to zero for the
-// duration of a (serial) test and returns a restore func for defer.
+// withZeroRetryBackoff sets both same-provider ladders (the transient jitter
+// ladder and the long usage-window ladder) to zero for the duration of a
+// (serial) test and returns a restore func for defer.
 func withZeroRetryBackoff() func() {
 	prev := sameProviderRetryBackoff
+	prevWindow := quotaWindowBackoff
 	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
-	return func() { sameProviderRetryBackoff = prev }
+	quotaWindowBackoff = func(int) time.Duration { return 0 }
+	return func() {
+		sameProviderRetryBackoff = prev
+		quotaWindowBackoff = prevWindow
+	}
 }
 
 // flakyThenOKProvider fails its first failCount stream attempts pre-commit
@@ -525,6 +531,41 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 	}
 	if provider.calls != sameProviderStreamRetries+1 {
 		t.Fatalf("provider calls=%d, want %d", provider.calls, sameProviderStreamRetries+1)
+	}
+}
+
+// The OpenCode free tier answers 429 FreeUsageLimitError while its rolling window
+// is spent. That window outlives the sub-second transient ladder, so the call
+// must wait it out on the quota-window ladder and succeed once it clears, rather
+// than dying as a model_error after about 1.5s.
+func TestTaskLLMStreamWaitsOutFreeUsageWindow(t *testing.T) {
+	defer withZeroRetryBackoff()()
+
+	// More consecutive failures than the default transient ladder survives: only
+	// the quota-window budget can reach the success.
+	provider := &flakyThenOKProvider{
+		failCount: sameProviderStreamRetries + 2,
+		failErr:   fmt.Errorf(`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`),
+		okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "ok"}},
+	}
+	hooks := taskLLMStreamHooks{
+		current: func(ctx context.Context) (taskLLMSelection, error) {
+			return taskLLMSelection{profileID: 11, provider: provider}, nil
+		},
+		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+			t.Error("a recoverable usage window must not advance the failover chain")
+			return db.TaskLLMTransition{}, nil
+		},
+	}
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	if err != nil {
+		t.Fatalf("usage window should have been waited out, got %v", err)
+	}
+	if provider.calls != sameProviderStreamRetries+3 {
+		t.Fatalf("provider calls=%d, want %d", provider.calls, sameProviderStreamRetries+3)
+	}
+	if len(events) == 0 || events[len(events)-1].Text != "ok" {
+		t.Fatalf("recovered stream missing its committed output: %+v", events)
 	}
 }
 

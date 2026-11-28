@@ -444,7 +444,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 // billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
 // authentication failures, network errors, and server failures are excluded.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
-var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second)|free[_\s-]*usage[_\s-]*limit|usage[_\s-]*limit[_\s-]*reached|free[_\s-]*tier)`)
 
 func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
@@ -477,6 +477,17 @@ func IsQuotaExhaustedMessage(message string) bool {
 	return strings.Contains(message, "resource_exhausted") &&
 		!strings.Contains(message, "rate limit") &&
 		!strings.Contains(message, "too many requests")
+}
+
+// IsQuotaWindowMessage reports a recoverable, time-based usage limit — a free
+// tier's rolling window, a per-minute quota, or an ordinary rate limit. These
+// clear on their own once the window rolls over, unlike IsQuotaExhaustedMessage,
+// which is a depleted balance that needs a human. Callers use this to wait the
+// window out: replaying on the sub-second transient ladder always finishes
+// inside a window measured in minutes, turning a temporary limit into a hard
+// failure.
+func IsQuotaWindowMessage(message string) bool {
+	return transientQuotaLimit.MatchString(message)
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429
