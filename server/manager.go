@@ -1315,7 +1315,14 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 		if reopenErr != nil {
 			return reopened, reopenErr
 		}
-		return reopened, nil
+		// The throughput-throttle reason parks on the same underlying cause; a
+		// profile save is an operator decision to retry, so it must clear both or a
+		// throttled intent would keep waiting for the sweeper.
+		throttled, reopenErr := task.Store.ReopenIntentsByBlockedReason(pgdb.IntentBlockedLLMThrottle)
+		if reopenErr != nil {
+			return reopened, reopenErr
+		}
+		return reopened + throttled, nil
 	}
 	return 0, nil
 }

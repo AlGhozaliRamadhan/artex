@@ -39,7 +39,7 @@ const toolAliasEnv = "ARTEX_TOOL_ALIASES"
 // Both entries are verified against the live endpoint: with these two renames the
 // full 46-tool payload goes from 429 to 200. A rarer transient 429 still arrives
 // occasionally with the aliases in place — that one is a verdict to confirm, not
-// a definition to rename; see quotaVerdictConfirms in server/task_llm.go.
+// a definition to rename; see QuotaVerdictConfirms in agent/quota_confirm.go.
 var defaultToolAliases = map[string]string{
 	"Read": "ReadFile",
 	"Edit": "EditFile",

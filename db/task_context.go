@@ -9,7 +9,18 @@ import (
 	"unicode/utf8"
 )
 
+// IntentBlockedLLMQuota marks an intent parked by a period cap: a depleted
+// balance, a credit wall, or a hard daily allowance. No retry inside a short
+// window can clear it, so it waits out the long quota cooldown.
 const IntentBlockedLLMQuota = "llm_quota_exhausted"
+
+// IntentBlockedLLMThrottle marks an intent parked by the free-tier allowance
+// verdict that measurement proved transient: the identical request body is
+// served normally on replay seconds later, so the gate is a throughput window,
+// not a depleted allowance. It carries its own short cooldown — parking it under
+// the period-cap reason was a 10-minute stall for a limit that reopens in tens
+// of seconds.
+const IntentBlockedLLMThrottle = "llm_throttle"
 
 // TaskLLMProfile is one ordered entry in a task's explicit failover chain.
 type TaskLLMProfile struct {

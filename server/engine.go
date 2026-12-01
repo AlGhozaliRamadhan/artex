@@ -1460,7 +1460,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// profile or agent binding). The tag is what lets a later profile save or
 		// model switch reopen the intent through ReopenIntentsByBlockedReason; an
 		// untagged "blocked" would stay parked until the operator re-ran it by hand.
-		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMQuota)
+		//
+		// The free-tier allowance verdict is a throughput window, not a period cap:
+		// the same request is served on replay seconds later, so it parks under the
+		// short-cooldown reason instead of waiting out the 10-minute quota cooldown.
+		reason := db.IntentBlockedLLMQuota
+		if agent.MayBeSpuriousQuotaVerdict(err.Error()) {
+			reason = db.IntentBlockedLLMThrottle
+		}
+		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, reason)
 	} else {
 		stateErr = t.Store.SettleIntentClaim(intent.ID, token, state)
 	}

@@ -78,3 +78,62 @@ func TestReopenIntentsBlockedBefore(t *testing.T) {
 		t.Fatalf("second sweep reopened=%d, want 0", again)
 	}
 }
+
+// The free-tier throughput gate is parked under its own reason so it can reopen
+// after a minute instead of waiting out the period-cap cooldown. The two reasons
+// must stay independent: a short sweep must not touch a real quota block, and a
+// long sweep must still honour its own cooldown.
+func TestReopenIntentsBlockedBeforeThrottleCooldown(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	expID, err := d.CreateExploration("throttle cooldown", "reopen throttled intents after a minute")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Exec(`DELETE FROM explorations WHERE id=$1`, expID) })
+	store := d.Exploration(expID)
+
+	add := func(summary, reason string, age time.Duration) int64 {
+		t.Helper()
+		id, err := store.AddIntent(map[string]any{"summary": summary}, 1, nil, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := store.ClaimIntentToken(id, "work#1")
+		if err != nil || token == "" {
+			t.Fatalf("claim %s: token=%q err=%v", summary, token, err)
+		}
+		if err := store.SettleIntentClaimBlocked(id, token, reason); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`UPDATE exploration_nodes SET completed_at = now() - make_interval(secs => $2) WHERE id=$1`, id, age.Seconds()); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	throttled := add("throttled a while ago", IntentBlockedLLMThrottle, 2*time.Minute)
+	quota := add("really out of quota", IntentBlockedLLMQuota, 2*time.Minute)
+	fresh := add("throttled just now", IntentBlockedLLMThrottle, 10*time.Second)
+
+	n, err := store.ReopenIntentsBlockedBefore(IntentBlockedLLMThrottle, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("reopened=%d, want 1 (only the aged throttle block)", n)
+	}
+	if row := readClaimRow(t, d, throttled); row.state != "open" || row.blockedReason.Valid {
+		t.Fatalf("throttled state=%q reason=%v, want open with the reason cleared", row.state, row.blockedReason)
+	}
+	if row := readClaimRow(t, d, fresh); row.state != "blocked" {
+		t.Fatalf("fresh throttle state=%q, want still blocked inside the cooldown", row.state)
+	}
+	if row := readClaimRow(t, d, quota); row.state != "blocked" || row.blockedReason.String != IntentBlockedLLMQuota {
+		t.Fatalf("quota state=%q reason=%q, want untouched by the short sweep", row.state, row.blockedReason.String)
+	}
+}

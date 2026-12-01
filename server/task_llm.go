@@ -354,16 +354,19 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 			// A rate-limit window and a broken connection both retry here, so name
 			// the real cause rather than reporting every wait as a rate limit — the
 			// distinction is what tells the operator whether to wait or to switch.
-			reason := "provider error"
-			if agent.IsQuotaWindowMessage(cause.Error()) {
-				reason = "provider rate limit"
-			} else if agent.MayBeSpuriousQuotaVerdict(cause.Error()) {
-				// Reported as exhaustion, but under confirmation: say so, because a
-				// real cap ends in a failover a few seconds later while a gate that
-				// misreported itself simply resumes.
-				reason = "reported quota limit, confirming"
+			//
+			// The free-tier allowance verdict is named for what it is: the gateway
+			// throttling a large request. Calling it a quota kept telling the operator
+			// the account was out of allowance while the retry was already succeeding.
+			var summary string
+			switch {
+			case agent.IsQuotaWindowMessage(cause.Error()):
+				summary = fmt.Sprintf("Provider rate limit; retrying in %s (attempt %d)", wait.Round(time.Second), attempt+1)
+			case agent.MayBeSpuriousQuotaVerdict(cause.Error()):
+				summary = fmt.Sprintf("Provider throttling large requests; retrying in %s (attempt %d)", wait.Round(time.Second), attempt+1)
+			default:
+				summary = fmt.Sprintf("LLM call failed (provider error), retrying in %s (attempt %d)", wait.Round(time.Second), attempt+1)
 			}
-			summary := fmt.Sprintf("LLM call failed (%s), retrying in %s (attempt %d)", reason, wait.Round(time.Second), attempt+1)
 			emit(db.Activity{Kind: "text", Summary: summary, Detail: cause.Error()})
 		},
 		quotaStop: func(ctx context.Context, selection taskLLMSelection, cause error) {
@@ -418,7 +421,11 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 					verdicts++
 					log.Printf("[task-llm] task %s reported quota exhausted, confirming on the same provider after %v (%d/%d): %v",
 						taskID, wait, verdicts, quotaVerdictConfirms, callErr)
-					if hooks.notice != nil {
+					// The first replay recovers the overwhelming majority of these
+					// verdicts (measured: 30 of 34), so announcing it printed a wall of
+					// "quota limit" rows for a retry that then succeeded. Announce from
+					// the second replay on: that is the case actually worth seeing.
+					if verdicts > 1 && hooks.notice != nil {
 						hooks.notice(ctx, selection, attempt, wait, callErr)
 					}
 					if sleepCtx(ctx, wait) {
@@ -579,7 +586,9 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 						verdicts++
 						log.Printf("[task-llm] task %s reported quota exhausted, confirming on the same provider after %v (%d/%d): %v",
 							taskID, wait, verdicts, quotaVerdictConfirms, streamErr)
-						if hooks.notice != nil {
+						// Same rule as the non-streaming path: the first replay is the
+						// routine case and recovers, so it stays out of the transcript.
+						if verdicts > 1 && hooks.notice != nil {
 							hooks.notice(ctx, selection, attempt, wait, streamErr)
 						}
 						if sleepCtx(ctx, wait) {
@@ -757,19 +766,17 @@ func sameProviderAttemptPolicy(configured int, backoffOf func(int) time.Duration
 // bounded and short relative to the cost of being wrong — a single false verdict
 // parks the intent on the quota cooldown, which was measured as a 10-minute
 // stall on a task with a single configured profile.
-const quotaVerdictConfirms = 3
+//
+// The ladder itself lives in agent/quota_confirm.go so the chat path — which
+// never goes through this runtime — confirms it identically instead of keeping a
+// second, drifting copy.
+const quotaVerdictConfirms = agent.QuotaVerdictConfirms
 
 // The ladder covers a short gate without hiding a real cap: about 19 seconds in
 // total, once per parked intent. It is worth that much because the alternative
 // measurements are asymmetric — a false verdict costs a 10-minute park plus a
 // task that looks dead, while a true one only starts its cooldown 19s later.
-var quotaVerdictBackoff = func(attempt int) time.Duration {
-	ladder := [...]time.Duration{2 * time.Second, 5 * time.Second, 12 * time.Second}
-	if attempt < len(ladder) {
-		return ladder[attempt]
-	}
-	return ladder[len(ladder)-1]
-}
+var quotaVerdictBackoff = agent.QuotaVerdictBackoff
 
 // confirmQuotaVerdict reports whether an explicit quota-exhaustion error should
 // be replayed on the same provider, and how long to wait first. verdicts counts
@@ -1076,17 +1083,27 @@ func (s *Server) emitLLMQuotaStop(ctx context.Context, selection taskLLMSelectio
 	if profileID == 0 {
 		profileID = selection.healthProfileID
 	}
-	summary := fmt.Sprintf("%s quota exhausted, no other profile to fail over to",
-		llmAuditProfileLabel(s.llmAuditProfile(profileID)))
+	label := llmAuditProfileLabel(s.llmAuditProfile(profileID))
+	// A free-tier allowance verdict is not a depleted account: the same request is
+	// served on replay seconds later, so it is reported as throttling and parked
+	// briefly rather than as an exhausted quota with nothing left to fail over to.
+	// Calling it "quota exhausted" in red was the row the operator kept reading as
+	// "the LLM is limited" while the task was in fact recovering.
+	summary := fmt.Sprintf("%s quota exhausted, no other profile to fail over to", label)
+	isErr := true
+	if agent.MayBeSpuriousQuotaVerdict(cause.Error()) {
+		summary = fmt.Sprintf("%s is throttling large requests (free-tier allowance verdict); parked briefly and retried automatically", label)
+		isErr = false
+	}
 	if emit := intercept.TaskEmitterFromCtx(ctx); emit != nil {
-		emit(db.Activity{Kind: "text", IsError: true, Summary: summary, Detail: cause.Error()})
+		emit(db.Activity{Kind: "text", IsError: isErr, Summary: summary, Detail: cause.Error()})
 		return
 	}
 	if selection.task == nil {
 		return
 	}
 	s.engine.emitActivity(selection.task, db.Activity{
-		Worker: "system", Kind: "llm_failover", IsError: true, Summary: summary, Detail: cause.Error(),
+		Worker: "system", Kind: "llm_failover", IsError: isErr, Summary: summary, Detail: cause.Error(),
 	})
 }
 

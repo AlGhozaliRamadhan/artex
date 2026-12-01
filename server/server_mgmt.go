@@ -2351,6 +2351,11 @@ func (s *Server) restoreTasksAfterProfileDelete(pg *db.DB) {
 					if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); reopenErr != nil {
 						slog.Warn("[llm-profile] reopen quota-blocked intents failed after profile delete", "task_id", task.ID, "err", reopenErr)
 					}
+					// The throttle reason is the same cause with a short cooldown; a
+					// profile change is exactly the intervention it is waiting for.
+					if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMThrottle); reopenErr != nil {
+						slog.Warn("[llm-profile] reopen throttle-blocked intents failed after profile delete", "task_id", task.ID, "err", reopenErr)
+					}
 				}
 				task.Notify()
 			}

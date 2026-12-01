@@ -82,6 +82,13 @@ then takes the normal failover. Billing and credit verdicts (`insufficient_quota
 `billing_hard_limit_reached`, `insufficient credit balance`) are **not** replayed: no retry can change
 them, and a test pins that (`TestTaskLLMStreamDoesNotConfirmBillingVerdicts`).
 
+The chat page does not go through that runtime at all: `ChatAgent` calls the provider directly, so the
+same verdict used to end a chat turn with `model_error` while the task paths recovered. `agent/quota_confirm.go`
+now applies the identical ladder as a provider wrapper around `ChatAgent`'s provider, for both `Stream`
+and `Complete`. A stream is only replayed before its first event reaches the caller; after that the turn
+is committed and a replay could duplicate output. The ladder constants live in that file and
+`server/task_llm.go` delegates to them, so the two paths cannot drift apart.
+
 Narrowed deliberately: `agent.MayBeSpuriousQuotaVerdict` matches only the allowance message. Broad
 confirmation changed the behaviour of five existing tests that encode an immediate failover for
 insufficient quota, and it would have delayed the one verdict that is genuinely terminal.
@@ -154,8 +161,9 @@ worth replaying" without a database query.
 | `agent/toolalias.go` | alias table, env parsing, `aliasTools`, `ToolDisplayName`, `warnRejectedToolDefinitions` |
 | `agent/assembly.go` | applies the aliases last in `AugmentTools` |
 | `agent/provider.go` | `IsQuotaExhaustedMessage`, `freeTierAllowanceVerdict`, `MayBeSpuriousQuotaVerdict`, 429→402 normalisation |
-| `server/task_llm.go` | `quotaVerdictConfirms`, `quotaVerdictBackoff`, `confirmQuotaVerdict`, both retry courses |
+| `agent/quota_confirm.go` | the 2/5/12 s ladder, `ConfirmQuotaVerdicts` provider wrapper used by `ChatAgent` |
+| `server/task_llm.go` | `quotaVerdictConfirms`, `quotaVerdictBackoff`, `confirmQuotaVerdict`, both retry courses (ladder delegated to `agent/quota_confirm.go`) |
 | `server/quota_auto_retry.go` | 10-minute sweeper that reopens intents parked for quota |
 | `db/task_context.go` | `ReopenIntentsBlockedBefore`, the cooldown enforced by the row itself |
 | `server/engine.go` | does not retry a deterministic quota refusal; tags the block reason |
-| `agent/toolalias_test.go`, `server/quota_verdict_test.go` | the rules above, pinned |
+| `agent/toolalias_test.go`, `server/quota_verdict_test.go`, `agent/quota_confirm_test.go` | the rules above, pinned |

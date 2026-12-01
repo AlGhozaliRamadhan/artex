@@ -30,6 +30,11 @@ import (
 const (
 	quotaAutoRetryTick     = time.Minute
 	quotaAutoRetryCooldown = 10 * time.Minute
+	// throttleAutoRetryCooldown is the free-tier throughput gate's cooldown. The
+	// same request returns 200 on replay seconds later, so a minute is already
+	// conservative; the period-cap cooldown turned a bump into a ten-minute stall.
+	// The tick is a minute, so the effective wait is one to two minutes.
+	throttleAutoRetryCooldown = time.Minute
 )
 
 // runQuotaAutoRetry sweeps parked quota intents until ctx is done. Started once
@@ -65,17 +70,36 @@ func (s *Server) quotaAutoRetrySweep() {
 			log.Printf("[quota-retry] task %s: reopen failed: %v", task.ID, err)
 			continue
 		}
-		if n == 0 {
+		// The throughput gate reopens in seconds, not a period, so its intents are
+		// eligible at the first sweep after a minute. Both classes are counted
+		// separately because the activity row has to name the right window: calling
+		// a one-minute throttle a "still closed after 10m0s" quota is what made a
+		// recovered run read like a dead one.
+		throttled, err := task.Store.ReopenIntentsBlockedBefore(db.IntentBlockedLLMThrottle, throttleAutoRetryCooldown)
+		if err != nil {
+			log.Printf("[quota-retry] task %s: throttle reopen failed: %v", task.ID, err)
+			continue
+		}
+		if n+throttled == 0 {
 			continue
 		}
 		// The row is the operator's only sign that the task did not silently
 		// stall: without it a reopened intent looks like the run simply resumed.
-		s.engine.emitActivity(task, db.Activity{
-			Worker:  "system",
-			Kind:    "text",
-			Summary: fmt.Sprintf("Provider quota window still closed after %s; retrying %d parked intent(s)", quotaAutoRetryCooldown, n),
-		})
-		log.Printf("[quota-retry] task %s: reopened %d intent(s) after %s cooldown", task.ID, n, quotaAutoRetryCooldown)
+		if n > 0 {
+			s.engine.emitActivity(task, db.Activity{
+				Worker:  "system",
+				Kind:    "text",
+				Summary: fmt.Sprintf("Provider quota window still closed after %s; retrying %d parked intent(s)", quotaAutoRetryCooldown, n),
+			})
+		}
+		if throttled > 0 {
+			s.engine.emitActivity(task, db.Activity{
+				Worker:  "system",
+				Kind:    "text",
+				Summary: fmt.Sprintf("Provider throttling window reopened; retrying %d parked intent(s)", throttled),
+			})
+		}
+		log.Printf("[quota-retry] task %s: reopened %d quota and %d throttled intent(s)", task.ID, n, throttled)
 		task.Notify()
 	}
 }

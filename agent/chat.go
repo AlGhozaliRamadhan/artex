@@ -42,7 +42,10 @@ type ChatAgent struct {
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
-	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
+	// Chat runs bypass the task LLM runtime (server/task_llm.go), so the free-tier
+	// allowance verdict has to be confirmed here too: one false 429 used to end the
+	// chat turn with model_error while the identical request replayed fine.
+	return &ChatAgent{prov: ConfirmQuotaVerdicts(prov), model: model, workDir: workDir, tx: tx, window: window}
 }
 
 // SetNonStreaming wires a resolver deciding whether chat runs use the
