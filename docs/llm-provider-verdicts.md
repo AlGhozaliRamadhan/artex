@@ -1,0 +1,161 @@
+# An LLM 429 is not proof of a rate limit
+
+Read this before changing anything about model selection, backoff, or the tool list because ARTEX
+"hit a quota". In this deployment the provider returns a free-tier-exhausted 429 for two reasons that
+have nothing to do with usage, and the cheap fix is on the request, not on the model.
+
+Incident: observed 2026-11-30 / 2026-12-01 against 9router (`http://127.0.0.1:20128/v1`, model
+`artex-main`, which fronts opencode zen). Every number below was measured against that endpoint.
+Re-derive the probes if the gateway changes; the method is in [Diagnosing a recurrence](#diagnosing-a-recurrence).
+
+---
+
+## The signature
+
+```
+openai: status 402: {"error":{"message":"[429]: {\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",
+\"message\":\"Free usage limit reached. Free models work in OpenCode (https://opencode.ai);
+subscribe to OpenCode Go to keep going: https://opencode.ai/go\"}}"}}
+```
+
+Two things about that string:
+
+- It says **402**, not 429. `quotaAwareTransport` in `agent/provider.go` normalises a provider 429
+  whose body matches the quota vocabulary into a 402 so `llmpool` treats it as a hard failure. A 402
+  therefore means "some layer decided this was a quota verdict", not "the gateway sent 402".
+- It arrives in **0.3 to 0.6 s** on calls whose real completions take 1.5 to 40 s. The request never
+  reached the model. That rules out "the upstream is overloaded", but it does not by itself tell a
+  real period cap from a false one: a genuine cap is also rejected before the model runs. The
+  discriminator is replay, not latency.
+
+---
+
+## Cause 1: specific capitalized tool definitions are rejected, deterministically
+
+The gateway refuses certain tool **names** and reports the refusal as an exhausted free tier.
+
+| Request (same prompt, same model, same minute) | Result |
+|---|---|
+| 46 tools, including `Read` and `Edit` | 429, ~0.3 s |
+| Same 46 tools, `Read`→`ReadFile`, `Edit`→`EditFile` | **200** |
+| `Read` alone, 558 B body | 429, 0.28 s |
+| `Read` alone, renamed to `ReadFile` | **200**, 1.8 s |
+| `read` (lowercase) | **200** |
+| `View`, `StrReplace`, `NotebookEdit`, `READ` | 429 |
+| No tools at all | 200 |
+
+Deterministic: repeated rounds gave the same answer every time, so it is a name rule and not flakiness.
+The same model kept answering the operator's own OpenCode chat throughout, because OpenCode's tool
+names are lowercase (`read`, `edit`), which is why "it works in my chat but not in ARTEX" was true and
+misleading at the same time.
+
+**Fix:** `agent/toolalias.go` aliases the wire name, `Read`→`ReadFile` and `Edit`→`EditFile`, applied
+to `Name()` in `AugmentTools` (`agent/assembly.go`) after every name-based lookup, so the request
+schema, the stored transcript and dispatch all agree. `ARTEX_TOOL_ALIASES="Name=Alias,..."` extends or
+overrides the table without a code change (an empty value removes an entry). `ToolDisplayName` returns
+the aliased name for text the model reads, so a prompt hint never names a tool the model cannot see.
+
+**The tool set was not reduced.** Counted from the recorded wire bodies: 46 tools in every planner
+request (37 calls, min = max) and 45 in every worker request (39 calls, min = max), 46 distinct names,
+no duplicates. Two names changed; nothing was dropped. A future agent proposing "fewer tools to avoid
+the 429" is solving the wrong problem.
+
+---
+
+## Cause 2: a cap verdict that is false
+
+With the aliases in place a residual 429 still arrived on roughly a third of the large calls
+(9 of 29 calls in task 6, scattered, never on the same payload twice).
+
+**It is not the payload.** The exact failing body was captured from `llm_records.raw_request`
+(`id=51`) and replayed verbatim minutes later: **200**. A real cap does not flip.
+
+That verdict was also expensive. ARTEX trusted the first 429, tripped the profile breaker, ended the
+planner turn with `model_error`, and the task then waited for the next planner heartbeat:
+`db.MinPlanHeartbeatSeconds` = 600 s. The log showed 12:08:09 → 12:18:18, exactly one cycle. From the
+operator's side the task simply stopped.
+
+**Fix:** a free-tier allowance verdict is replayed on the same provider before it is believed, at 2 s,
+5 s and 12 s (3 confirmations, about 19 s if all fail), on both `completeTaskLLM` and `streamTaskLLM`
+in `server/task_llm.go`. A false verdict recovers inside the round; a true one costs 19 s once and
+then takes the normal failover. Billing and credit verdicts (`insufficient_quota`,
+`billing_hard_limit_reached`, `insufficient credit balance`) are **not** replayed: no retry can change
+them, and a test pins that (`TestTaskLLMStreamDoesNotConfirmBillingVerdicts`).
+
+Narrowed deliberately: `agent.MayBeSpuriousQuotaVerdict` matches only the allowance message. Broad
+confirmation changed the behaviour of five existing tests that encode an immediate failover for
+insufficient quota, and it would have delayed the one verdict that is genuinely terminal.
+
+**Backstop:** if a cap verdict does trip the breaker, the intent parks with
+`db.IntentBlockedLLMQuota` instead of passing silently, and `server/quota_auto_retry.go` reopens it
+after 10 minutes via `ReopenIntentsBlockedBefore` (gated on `completed_at`, database clock). That is
+a safety net, not the fix.
+
+---
+
+## Why "not rate limited" is the correct reading
+
+| Observation | What it proves |
+|---|---|
+| 0.3 to 0.6 s rejection, 1.5 to 40 s real latency | the gateway answered; the model never ran |
+| the failing body returns 200 verbatim on replay | the verdict is not a function of the request |
+| the same body with one tool renamed returns 200 | a name, not load, decides it |
+| 24 tiny requests 1 s apart: 0 failures | not a requests-per-minute limit |
+| the operator's own chat on the same model and key worked throughout | not an account-wide allowance |
+| no `llm_quota_exhausted` rows and no parked intents after the fix | the cap is not actually being consumed |
+
+One caveat worth keeping honest: the free tier does throttle a real fraction of large calls. What is
+false is the conclusion that the allowance is *used up*, and the remedy is a 2-second replay instead of
+a model change or a task stall.
+
+---
+
+## Diagnosing a recurrence
+
+1. **Latency first.** `select id, worker, status, latency_ms from llm_records where status='error' order
+   by id desc limit 20;` Under ~1 s means the gateway rejected it before the model. Over several
+   seconds means something else is happening and this document does not cover it.
+2. **Replay the body.** Pull `raw_request` (base64 it: `encode(convert_to(raw_request,'UTF8'),'base64')`,
+   psql mangles backslashes otherwise), POST it unchanged to the profile's `base_url`, and compare.
+   200 on replay = false verdict. 429 again = probably a real cap.
+3. **Rename probe.** Reduce the body to one tool and test `Name` against `NameFile` / lowercase. A flip
+   between the two confirms a name rule; extend `ARTEX_TOOL_ALIASES` rather than touching code.
+4. **Check the ladder fired.** `select summary from activity where summary like '%confirming%'`, and
+   the server log line `reported quota exhausted, confirming on the same provider after 2s (n/3)`.
+5. **Confirm nothing parked.** `select count(*) from exploration_nodes where blocked_reason like '%quota%';`
+   A non-zero count after 10 minutes means the sweeper is not running (`server/server.go` starts it).
+
+The transport also logs once per tool-carrying request that receives a cap verdict, listing all 46
+names (`warnRejectedToolDefinitions`). That line distinguishes "a blocked definition" from "a verdict
+worth replaying" without a database query.
+
+---
+
+## Anti-patterns
+
+- **"The free tier is used up, switch models."** The same model and key answered the operator's chat
+  in the same minutes. Switching models hides the bug and changes the thing the operator chose.
+- **"Reduce the tool count."** Never happened; the count is constant at 46/45. Trimming tools changes
+  what the agent can do and does not address a name rule.
+- **"Add a longer backoff."** A false verdict does not need patience, it needs one retry. A longer
+  cooldown makes the stall worse.
+- **"Trust the provider message."** It is the provider's error text, not evidence. Verify it by replay
+  before it changes state.
+- **Adding a fourth confirmation.** The ladder is sized on asymmetric cost: a false verdict costs a
+  600-second heartbeat stall, a true one costs 19 seconds once. More attempts buy little and delay a
+  real cap.
+
+---
+
+## Files
+
+| File | Role |
+|---|---|
+| `agent/toolalias.go` | alias table, env parsing, `aliasTools`, `ToolDisplayName`, `warnRejectedToolDefinitions` |
+| `agent/assembly.go` | applies the aliases last in `AugmentTools` |
+| `agent/provider.go` | `IsQuotaExhaustedMessage`, `freeTierAllowanceVerdict`, `MayBeSpuriousQuotaVerdict`, 429→402 normalisation |
+| `server/task_llm.go` | `quotaVerdictConfirms`, `quotaVerdictBackoff`, `confirmQuotaVerdict`, both retry courses |
+| `server/quota_auto_retry.go` | 10-minute sweeper that reopens intents parked for quota |
+| `db/task_context.go` | `ReopenIntentsBlockedBefore`, the cooldown enforced by the row itself |
+| `server/engine.go` | does not retry a deterministic quota refusal; tags the block reason |
+| `agent/toolalias_test.go`, `server/quota_verdict_test.go` | the rules above, pinned |

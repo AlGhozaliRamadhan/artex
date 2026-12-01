@@ -103,10 +103,16 @@ binary via `server/webui_embed.go` when built with `-tags embedui`.
   addresses.
 - **ADR-003 — AES-GCM with per-column AAD.** Sealed values are bound to their table and
   column (and settings to their key), so a ciphertext cannot be moved to another field.
+- **ADR-004 — A provider verdict is a claim, not a fact.** A 429 that reads "usage limit"
+  may describe a rejected tool name or a transient refusal; the same body can return 200 on
+  replay. The request is fixed (aliased tool names) and the verdict is replayed before it
+  parks an intent, trips a breaker or changes the model. See
+  `docs/llm-provider-verdicts.md`.
 
 ## 7. Where to look next
 
 - `docs/OPS.md` for startup, configuration precedence, backup and key rotation.
+- `docs/llm-provider-verdicts.md` for why a provider 429 is not proof of a rate limit.
 - `docs/vulnerability-traffic-evidence.md` for how a finding keeps its receipts.
 - `docs/traffic-rewrite-rules.md` for the rewrite engine.
 - `scripts/verify.sh` to reproduce the CI checks locally.
