@@ -25,11 +25,12 @@ func TestResolveRetryUnconfigured(t *testing.T) {
 	}
 }
 
-// A recoverable usage window (free tier / RPM) is waited out on a long ladder.
+// A recoverable rate-limit window (RPM/TPM) is waited out on the quota ladder.
 // The sub-second jitter ladder always expires inside a window measured in
-// minutes, which is what turned a temporary 429 into a hard model_error.
+// minutes, which is what turned a temporary 429 into a hard model_error. The
+// budget is bounded: a window that never clears must surface, not spin forever.
 func TestSameProviderAttemptPolicyQuotaWindow(t *testing.T) {
-	windowErr := fmt.Errorf(`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
+	windowErr := fmt.Errorf(`openai: status 429: {"error":{"message":"Rate limit reached for requests per minute (RPM)"}}`)
 	retries, backoff := sameProviderAttemptPolicy(sameProviderStreamRetries, sameProviderRetryBackoff, 0, windowErr)
 	if retries != quotaWindowRetries {
 		t.Fatalf("retries=%d, want %d", retries, quotaWindowRetries)
@@ -49,6 +50,22 @@ func TestSameProviderAttemptPolicyQuotaWindow(t *testing.T) {
 	}
 	if backoff != time.Second {
 		t.Fatalf("backoff(1)=%v, want the default 1s ladder", backoff)
+	}
+
+	// An explicitly disabled retry layer stays disabled even for a usage window.
+	retries, _ = sameProviderAttemptPolicy(-1, sameProviderRetryBackoff, 0, windowErr)
+	if retries != -1 {
+		t.Fatalf("retries=%d, want the disabled -1 to be respected", retries)
+	}
+
+	// A period cap is not a window: it must not buy the long ladder at all, or a
+	// limit that resets tomorrow would hold the worker for the whole budget.
+	capErr := fmt.Errorf(`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`)
+	if agent.IsQuotaWindowMessage(capErr.Error()) {
+		t.Fatal("a free-tier period cap must not be classified as a recoverable window")
+	}
+	if !agent.IsQuotaExhaustedMessage(capErr.Error()) {
+		t.Fatal("a free-tier period cap must be classified as exhaustion")
 	}
 }
 

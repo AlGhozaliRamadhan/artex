@@ -123,7 +123,7 @@ func TestOrchestratorAgentsExcludeExecutionTools(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := prov.seen()
-		for _, want := range []string{"Bash", "Read", "Write", "Edit", "WebFetch"} {
+		for _, want := range []string{"Bash", ToolDisplayName("Read"), "Write", ToolDisplayName("Edit"), "WebFetch"} {
 			if !got[want] {
 				t.Errorf("pentest missing expected tool %q", want)
 			}

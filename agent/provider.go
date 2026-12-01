@@ -444,7 +444,34 @@ func (c Config) NewProvider() (llm.Provider, error) {
 // billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
 // authentication failures, network errors, and server failures are excluded.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
-var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second)|free[_\s-]*usage[_\s-]*limit|usage[_\s-]*limit[_\s-]*reached|free[_\s-]*tier)`)
+var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+
+// hardUsageCap matches a usage limit that does NOT clear inside a retry window:
+// a free tier's period allowance, an exhausted daily quota, or a subscription
+// wall. Providers report these as 429, which is why they used to be lumped in
+// with per-minute rate limits and waited out forever on a single-model
+// deployment — a limit that resets tomorrow never clears during the ladder, so
+// the worker spins with no visible reason until its run budget dies. They are
+// terminal for the period: surface them so the chain can fail over and the
+// intent can park with an actionable reason. A genuine per-minute limit in the
+// same message still wins, because transientQuotaLimit is tested first.
+var hardUsageCap = regexp.MustCompile(`(?i)(?:free[_\s-]*usage[_\s-]*limit|usage[_\s-]*limit[_\s-]*reached|free[_\s-]*tier[_\s-]*(?:limit|quota|exhausted|cap)|daily[_\s-]*(?:quota|limit|usage|allowance)|monthly[_\s-]*(?:quota|limit|usage|allowance)|subscription[_\s-]*(?:required|limit|quota|expired))`)
+
+// freeTierAllowanceVerdict matches the one cap class observed to be reported
+// falsely. A gateway answered a request with an instant 429 reading "Free usage
+// limit reached" while the identical payload returned 200 on the next attempt,
+// seconds later, on a model that kept serving every other call. Treating that
+// verdict as final cost a whole intent.
+var freeTierAllowanceVerdict = regexp.MustCompile(`(?i)free[_\s-]*(?:usage|tier)[_\s-]*(?:limit|quota|cap|allowance)`)
+
+// MayBeSpuriousQuotaVerdict reports a quota-exhaustion verdict that deserves a
+// replay before it is believed. Deliberately narrow: it covers the free-tier
+// allowance message, which is the only class with evidence of being false.
+// Billing, credit and payment verdicts stay on the immediate failover path —
+// they do not clear by retrying, so replaying them only delays the fallback.
+func MayBeSpuriousQuotaVerdict(message string) bool {
+	return freeTierAllowanceVerdict.MatchString(message)
+}
 
 func IsQuotaExhaustedMessage(message string) bool {
 	message = strings.ToLower(message)
@@ -458,6 +485,12 @@ func IsQuotaExhaustedMessage(message string) bool {
 	// These limits recover with time and must stay on the current provider.
 	if transientQuotaLimit.MatchString(message) {
 		return false
+	}
+	// A period cap (free tier allowance, daily quota, subscription wall) is
+	// reported as 429 but does not clear while a retry ladder runs. Treat it as
+	// exhaustion so the caller fails over or parks instead of spinning.
+	if hardUsageCap.MatchString(message) {
+		return true
 	}
 	markers := []string{
 		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
@@ -479,13 +512,13 @@ func IsQuotaExhaustedMessage(message string) bool {
 		!strings.Contains(message, "too many requests")
 }
 
-// IsQuotaWindowMessage reports a recoverable, time-based usage limit — a free
-// tier's rolling window, a per-minute quota, or an ordinary rate limit. These
-// clear on their own once the window rolls over, unlike IsQuotaExhaustedMessage,
-// which is a depleted balance that needs a human. Callers use this to wait the
-// window out: replaying on the sub-second transient ladder always finishes
-// inside a window measured in minutes, turning a temporary limit into a hard
-// failure.
+// IsQuotaWindowMessage reports a recoverable, time-based rate limit — a
+// per-minute or per-second quota, or an ordinary 429. These clear on their own
+// within a retry ladder, unlike IsQuotaExhaustedMessage, which covers a depleted
+// balance or an exhausted period allowance that needs a human or a failover.
+// Callers use this to wait the window out: replaying on the sub-second transient
+// ladder always finishes inside a window measured in minutes, turning a
+// temporary limit into a hard failure.
 func IsQuotaWindowMessage(message string) bool {
 	return transientQuotaLimit.MatchString(message)
 }
@@ -526,7 +559,8 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	snap := requestBodySnapshot(req)
+	capt.SetRequest(snap)
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
@@ -548,6 +582,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return resp, nil
 	}
 	if IsQuotaExhaustedMessage(string(body)) {
+		warnRejectedToolDefinitions(snap)
 		resp.StatusCode = http.StatusPaymentRequired
 		resp.Status = "402 Payment Required"
 	}
@@ -573,8 +608,18 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+// llmResponseHeaderTimeout bounds how long a provider may take to answer with
+// response headers. It is deliberately generous — a 200k-token prompt on a slow
+// free tier is legitimately slow — but it stops the failure mode where the TCP
+// connection is accepted and then nothing ever arrives: without it the worker
+// sits in the read with no activity and no error until its run budget expires.
+// The stream body itself stays unbounded, because a long completion is normal and
+// the caller's context already cancels it.
+const llmResponseHeaderTimeout = 5 * time.Minute
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = llmResponseHeaderTimeout
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars

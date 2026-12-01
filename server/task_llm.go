@@ -15,6 +15,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
@@ -178,6 +179,17 @@ type taskLLMStreamHooks struct {
 	// is not already the failover Pool (the chain, a bound agent, the global
 	// profile). Optional: test literals leave it nil and the call sites skip it.
 	recordHealth func(ctx context.Context, profileID int64, stream, committed bool, err error)
+	// notice reports a wait the call is about to serve before replaying a failed
+	// attempt on the same provider. Without it a retrying call is invisible: the
+	// intent stays "running" with no new activity, so the UI shows a bare
+	// "Live streaming…" spinner for as long as the ladder lasts and the operator
+	// cannot tell a slow model from a stalled one. Optional; nil skips the report.
+	notice func(ctx context.Context, selection taskLLMSelection, attempt int, wait time.Duration, cause error)
+	// quotaStop reports a terminal quota failure that the failover chain recorded
+	// no transition row for — a global profile or an agent binding has no chain
+	// entry to mark, so the intent would otherwise just turn up "blocked" with no
+	// explanation. Optional; nil skips the report.
+	quotaStop func(ctx context.Context, selection taskLLMSelection, cause error)
 }
 
 // healthIDFor returns the profile whose breaker state a call on this provider
@@ -334,6 +346,29 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 		transition: func(selection taskLLMSelection, transition db.TaskLLMTransition, cause error) {
 			r.s.emitTaskLLMTransition(selection.task, transition, cause)
 		},
+		notice: func(ctx context.Context, selection taskLLMSelection, attempt int, wait time.Duration, cause error) {
+			emit := intercept.TaskEmitterFromCtx(ctx)
+			if emit == nil {
+				return
+			}
+			// A rate-limit window and a broken connection both retry here, so name
+			// the real cause rather than reporting every wait as a rate limit — the
+			// distinction is what tells the operator whether to wait or to switch.
+			reason := "provider error"
+			if agent.IsQuotaWindowMessage(cause.Error()) {
+				reason = "provider rate limit"
+			} else if agent.MayBeSpuriousQuotaVerdict(cause.Error()) {
+				// Reported as exhaustion, but under confirmation: say so, because a
+				// real cap ends in a failover a few seconds later while a gate that
+				// misreported itself simply resumes.
+				reason = "reported quota limit, confirming"
+			}
+			summary := fmt.Sprintf("LLM call failed (%s), retrying in %s (attempt %d)", reason, wait.Round(time.Second), attempt+1)
+			emit(db.Activity{Kind: "text", Summary: summary, Detail: cause.Error()})
+		},
+		quotaStop: func(ctx context.Context, selection taskLLMSelection, cause error) {
+			r.s.emitLLMQuotaStop(ctx, selection, cause)
+		},
 	}
 }
 
@@ -371,17 +406,35 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		// Same-provider safe-window retry: a non-streaming call either succeeds or
 		// fails as a whole — no partially delivered output — so any transient failure can be retried verbatim.
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
+		verdicts := 0
 		for attempt := 0; ; attempt++ {
 			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
 			total.Add(usage)
 			if hooks.recordHealth != nil {
 				hooks.recordHealth(ctx, selection.healthProfileID, false, false, callErr)
 			}
+			if callErr != nil && ctx.Err() == nil && quotaVerdictNeedsConfirmation(callErr) {
+				if wait, again := confirmQuotaVerdict(verdicts); again {
+					verdicts++
+					log.Printf("[task-llm] task %s reported quota exhausted, confirming on the same provider after %v (%d/%d): %v",
+						taskID, wait, verdicts, quotaVerdictConfirms, callErr)
+					if hooks.notice != nil {
+						hooks.notice(ctx, selection, attempt, wait, callErr)
+					}
+					if sleepCtx(ctx, wait) {
+						return llm.Message{}, "", total, ctx.Err() // cancelled during backoff → stop
+					}
+					continue
+				}
+			}
 			if callErr != nil && ctx.Err() == nil && isRetryableStreamError(callErr) {
 				limit, backoff := sameProviderAttemptPolicy(retries, backoffOf, attempt, callErr)
-				if attempt < limit {
-					log.Printf("[task-llm] task %s non-streaming call failed, retrying on the same provider after %v (%d/%d): %v",
-						taskID, backoff, attempt+1, limit, callErr)
+				if limit < 0 || attempt < limit {
+					log.Printf("[task-llm] task %s non-streaming call failed, retrying on the same provider after %v (%d/%s): %v",
+						taskID, backoff, attempt+1, retryBudgetLabel(limit), callErr)
+					if hooks.notice != nil {
+						hooks.notice(ctx, selection, attempt, backoff, callErr)
+					}
 					if sleepCtx(ctx, backoff) {
 						return llm.Message{}, "", total, ctx.Err() // cancelled during backoff → stop
 					}
@@ -415,6 +468,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		}
 		// profileID=0: the explicit chain was cleared; non-quota error: pass through. Neither changes the task failover state.
 		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
+			if selection.profileID == 0 && isQuotaExhaustedError(callErr) && hooks.quotaStop != nil {
+				hooks.quotaStop(ctx, selection, callErr)
+			}
 			return llm.Message{}, "", total, callErr
 		}
 		transition, markErr := hooks.exhaust(selection, callErr)
@@ -425,6 +481,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			hooks.transition(selection, transition, callErr)
 		}
 		if !transition.Stale && transition.NextProfileID == nil {
+			if !transition.Advanced && hooks.quotaStop != nil {
+				hooks.quotaStop(ctx, selection, callErr)
+			}
 			return llm.Message{}, "", total, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
 		}
 		// No output has been delivered to the caller, so replaying the same logical request on the next profile is safe.
@@ -472,6 +531,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				return yield(event, nil)
 			}
 			retries, backoffOf := sameProviderRetryPolicy(selection.retry)
+			verdicts := 0
 			// Same-provider safe-window retry: a transient failure before committed
 			// (nothing delivered to the caller yet) can be replayed verbatim without
 			// duplicating model output or tool executions. After committed, on ctx cancellation, or on deterministic/quota errors it breaks out to the original pass-through/failover logic below.
@@ -514,11 +574,29 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					}
 					pending = nil
 				}
+				if streamErr != nil && !committed && ctx.Err() == nil && quotaVerdictNeedsConfirmation(streamErr) {
+					if wait, again := confirmQuotaVerdict(verdicts); again {
+						verdicts++
+						log.Printf("[task-llm] task %s reported quota exhausted, confirming on the same provider after %v (%d/%d): %v",
+							taskID, wait, verdicts, quotaVerdictConfirms, streamErr)
+						if hooks.notice != nil {
+							hooks.notice(ctx, selection, attempt, wait, streamErr)
+						}
+						if sleepCtx(ctx, wait) {
+							yield(llm.StreamEvent{}, ctx.Err()) // cancelled during backoff → stop
+							return
+						}
+						continue
+					}
+				}
 				if streamErr != nil && !committed && ctx.Err() == nil && isRetryableStreamError(streamErr) {
 					limit, backoff := sameProviderAttemptPolicy(retries, backoffOf, attempt, streamErr)
-					if attempt < limit {
-						log.Printf("[task-llm] task %s pre-commit stream failure, retrying on the same provider after %v (%d/%d): %v",
-							taskID, backoff, attempt+1, limit, streamErr)
+					if limit < 0 || attempt < limit {
+						log.Printf("[task-llm] task %s pre-commit stream failure, retrying on the same provider after %v (%d/%s): %v",
+							taskID, backoff, attempt+1, retryBudgetLabel(limit), streamErr)
+						if hooks.notice != nil {
+							hooks.notice(ctx, selection, attempt, backoff, streamErr)
+						}
 						if sleepCtx(ctx, backoff) {
 							yield(llm.StreamEvent{}, ctx.Err()) // cancelled during backoff → stop
 							return
@@ -563,6 +641,9 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			// bundle was still in use. Agent/global fallback errors follow the legacy
 			// behavior and never mutate task failover state.
 			if selection.profileID == 0 || !isQuotaExhaustedError(streamErr) {
+				if selection.profileID == 0 && isQuotaExhaustedError(streamErr) && hooks.quotaStop != nil {
+					hooks.quotaStop(ctx, selection, streamErr)
+				}
 				yield(llm.StreamEvent{}, streamErr)
 				return
 			}
@@ -583,6 +664,9 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				hooks.transition(selection, transition, streamErr)
 			}
 			if committed || (!transition.Stale && transition.NextProfileID == nil) {
+				if !transition.Advanced && hooks.quotaStop != nil {
+					hooks.quotaStop(ctx, selection, streamErr)
+				}
 				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})
 				return
 			}
@@ -633,12 +717,15 @@ var sameProviderRetryBackoff = func(attempt int) time.Duration {
 	return min(500*time.Millisecond*(1<<attempt), 4*time.Second)
 }
 
-// A recoverable usage window (a free tier's rolling limit, a per-minute quota,
-// an ordinary rate limit) is measured in minutes. The default same-provider
-// ladder finishes in about 1.5s — always inside the window — so a temporary
-// limit becomes a hard model_error and the intent dies having produced nothing.
-// Wait the window out instead, on a long capped ladder. Pause/kill still break
-// out immediately through sleepCtx.
+// A recoverable usage window (a per-minute quota, an ordinary rate limit) is
+// measured in minutes. The default same-provider ladder finishes in about 1.5s —
+// always inside the window — so a temporary limit becomes a hard model_error and
+// the intent dies having produced nothing. Wait the window out instead, on a
+// long capped ladder, for a bounded number of attempts: 30s + 1m + 2m + 4m is
+// about 7.5 minutes, long enough for any per-minute window and short enough that
+// a window which never clears (or a period cap) still surfaces as a visible
+// failure instead of an unbounded silent wait. Pause and kill break out
+// immediately through sleepCtx.
 const quotaWindowRetries = 4
 
 var quotaWindowBackoff = func(attempt int) time.Duration {
@@ -648,12 +735,67 @@ var quotaWindowBackoff = func(attempt int) time.Duration {
 // sameProviderAttemptPolicy resolves the retry budget and the wait before one
 // failed attempt is replayed on the same provider. A recoverable usage window
 // gets the long ladder (and at least quotaWindowRetries attempts); every other
-// transient failure keeps the configured jitter policy unchanged.
+// transient failure keeps the configured jitter policy unchanged. An explicitly
+// disabled retry layer (configured < 0) is left alone.
 func sameProviderAttemptPolicy(configured int, backoffOf func(int) time.Duration, attempt int, err error) (int, time.Duration) {
-	if agent.IsQuotaWindowMessage(err.Error()) {
+	if configured >= 0 && agent.IsQuotaWindowMessage(err.Error()) {
 		return max(configured, quotaWindowRetries), quotaWindowBackoff(attempt)
 	}
 	return configured, backoffOf(attempt)
+}
+
+// A quota-exhaustion verdict is not always true. Gateways front several
+// upstreams and answer a request with an instant 429 whose body reads like an
+// exhausted free tier while the very same request, replayed seconds later,
+// is served normally — measured at 483ms on a payload that returned 200 on
+// replay, on a model that kept answering every other call. Accepting the first
+// verdict turned one blip into a terminal model_error and cost the intent.
+//
+// So the verdict has to be confirmed by replay before it is trusted: a real
+// period cap keeps failing across every attempt, while a gate that let the
+// request through once resolves on the first or second repeat. The ladder is
+// bounded and short relative to the cost of being wrong — a single false verdict
+// parks the intent on the quota cooldown, which was measured as a 10-minute
+// stall on a task with a single configured profile.
+const quotaVerdictConfirms = 3
+
+// The ladder covers a short gate without hiding a real cap: about 19 seconds in
+// total, once per parked intent. It is worth that much because the alternative
+// measurements are asymmetric — a false verdict costs a 10-minute park plus a
+// task that looks dead, while a true one only starts its cooldown 19s later.
+var quotaVerdictBackoff = func(attempt int) time.Duration {
+	ladder := [...]time.Duration{2 * time.Second, 5 * time.Second, 12 * time.Second}
+	if attempt < len(ladder) {
+		return ladder[attempt]
+	}
+	return ladder[len(ladder)-1]
+}
+
+// confirmQuotaVerdict reports whether an explicit quota-exhaustion error should
+// be replayed on the same provider, and how long to wait first. verdicts counts
+// the confirmations already spent on this logical call.
+func confirmQuotaVerdict(verdicts int) (wait time.Duration, again bool) {
+	if verdicts >= quotaVerdictConfirms {
+		return 0, false
+	}
+	return quotaVerdictBackoff(verdicts), true
+}
+
+// quotaVerdictNeedsConfirmation reports whether this failure is a cap verdict
+// worth replaying before it is trusted. Only the free-tier allowance class
+// qualifies: a billing or credit verdict is real, so it keeps its immediate
+// failover.
+func quotaVerdictNeedsConfirmation(err error) bool {
+	return err != nil && isQuotaExhaustedError(err) && agent.MayBeSpuriousQuotaVerdict(err.Error())
+}
+
+// retryBudgetLabel renders a retry budget for logs, where a negative budget
+// means the retry layer is disabled.
+func retryBudgetLabel(limit int) string {
+	if limit < 0 {
+		return "off"
+	}
+	return fmt.Sprintf("%d", limit)
 }
 
 // sameProviderRetryPolicy resolves which same-provider retry parameters this call
@@ -915,6 +1057,37 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 	}})
 	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: kind, IsError: transition.ChainExhausted, Summary: summary, Detail: cause.Error(), Metadata: metadata})
 	log.Printf("[llm-failover] task %s: %s", t.ID, summary)
+}
+
+// emitLLMQuotaStop records why a call stopped for a quota/period cap when the
+// failover chain produced no transition row of its own. A global profile or an
+// agent binding has no chain entry to mark, so without this the intent simply
+// turns up "blocked" with no explanation — which reads exactly like the silent
+// stall this replaces. It prefers the caller's session transcript so the row
+// lands next to the work that stopped.
+func (s *Server) emitLLMQuotaStop(ctx context.Context, selection taskLLMSelection, cause error) {
+	if cause == nil {
+		return
+	}
+	// The global/binding path leaves profileID at 0 (chain semantics), but the
+	// breaker id still names the profile that actually failed — use it so the row
+	// points at a concrete profile instead of "default profile".
+	profileID := selection.profileID
+	if profileID == 0 {
+		profileID = selection.healthProfileID
+	}
+	summary := fmt.Sprintf("%s quota exhausted, no other profile to fail over to",
+		llmAuditProfileLabel(s.llmAuditProfile(profileID)))
+	if emit := intercept.TaskEmitterFromCtx(ctx); emit != nil {
+		emit(db.Activity{Kind: "text", IsError: true, Summary: summary, Detail: cause.Error()})
+		return
+	}
+	if selection.task == nil {
+		return
+	}
+	s.engine.emitActivity(selection.task, db.Activity{
+		Worker: "system", Kind: "llm_failover", IsError: true, Summary: summary, Detail: cause.Error(),
+	})
 }
 
 func (s *Server) llmAuditProfile(id int64) *llmAuditProfile {

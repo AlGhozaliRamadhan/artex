@@ -593,3 +593,22 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason
 	n, _ := res.RowsAffected()
 	return n, nil
 }
+
+// ReopenIntentsBlockedBefore is ReopenIntentsByBlockedReason gated on how long an
+// intent has been parked: it only reopens intents blocked with reason at least
+// olderThan ago (measured on completed_at, which both block paths stamp with the
+// database clock). A caller that sweeps on a tick uses this so a cooldown is
+// enforced by the row itself, with no per-intent bookkeeping to keep in sync:
+// reopening clears completed_at, so the next block starts a fresh window.
+func (s *ExplorationStore) ReopenIntentsBlockedBefore(reason string, olderThan time.Duration) (int64, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='open', blocked_reason=NULL, completed_at=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason=$2
+  AND completed_at IS NOT NULL AND completed_at <= now() - make_interval(secs => $3)`,
+		s.expID, reason, olderThan.Seconds())
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}

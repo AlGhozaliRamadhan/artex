@@ -79,10 +79,15 @@ var errWorkControlConflict = errors.New("work control conflict")
 // retryableWorkerModelError excludes errors already handled by the task router.
 // In particular, a quota error after partial streaming advances the task cursor
 // for the next LLM call but must not replay this whole intent on the backup.
+// A quota/period cap is deterministic for its period, so a rerun only repeats the
+// same rejection (and duplicates the visible stop row); it must surface at once.
 // A NOA budget refusal is deterministic and never reached the provider, so a
 // rerun would only fail the same way.
 func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
-	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err) && !errors.Is(err, agent.ErrNoaBudget)
+	return reason == harness.ReasonModelError &&
+		!isTaskLLMRuntimeError(err) &&
+		!isQuotaExhaustedError(err) &&
+		!errors.Is(err, agent.ErrNoaBudget)
 }
 
 // Engine drives the event-driven exploration loop with real LLM agents
@@ -1450,7 +1455,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		log.Printf("[worker %s] intent %d ran out of time (exhausted), wrote back %s after settling", name, intent.ID, wrote)
 	}
 	var stateErr error
-	if state == "blocked" && isTaskLLMChainExhausted(err) {
+	if state == "blocked" && (isTaskLLMChainExhausted(err) || isQuotaExhaustedError(err)) {
+		// Tag the quota reason even when no explicit chain was involved (global
+		// profile or agent binding). The tag is what lets a later profile save or
+		// model switch reopen the intent through ReopenIntentsByBlockedReason; an
+		// untagged "blocked" would stay parked until the operator re-ran it by hand.
 		stateErr = t.Store.SettleIntentClaimBlocked(intent.ID, token, db.IntentBlockedLLMQuota)
 	} else {
 		stateErr = t.Store.SettleIntentClaim(intent.ID, token, state)

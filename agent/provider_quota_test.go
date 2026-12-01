@@ -25,6 +25,10 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`billing_not_active`,
 		`credit balance is too low`,
 		`insufficient funds, please top up`,
+		// A free tier's period allowance is reported as 429 but does not clear
+		// inside a retry ladder, so it belongs with the terminal caps.
+		`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`,
+		`usage_limit_reached: daily allowance spent`,
 	}
 	for _, message := range positive {
 		if !IsQuotaExhaustedMessage(message) {
@@ -54,13 +58,13 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 	}
 }
 
-// The OpenCode free tier reports a rolling usage window as 429
-// FreeUsageLimitError. It is recoverable, so it must not be mistaken for a
-// depleted balance, and it must be recognized as a window the caller can wait out.
+// The OpenCode free tier reports an exhausted period allowance as 429
+// FreeUsageLimitError. It is still classified as exhaustion — it does not clear
+// inside a rate window — but MayBeSpuriousQuotaVerdict marks it as the one class
+// that must be replayed before it is trusted (see its doc comment).
 func TestIsQuotaWindowMessage(t *testing.T) {
 	t.Parallel()
 	positive := []string{
-		`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`,
 		`status 429: rate limit exceeded`,
 		`too many requests per minute`,
 		`RESOURCE_EXHAUSTED: TPM quota exceeded`,
@@ -81,10 +85,49 @@ func TestIsQuotaWindowMessage(t *testing.T) {
 		`status 401: invalid api key`,
 		`status 500: internal server error`,
 		`context length exceeded`,
+		`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`,
 	}
 	for _, message := range negative {
 		if IsQuotaWindowMessage(message) {
 			t.Errorf("unexpected usage-window classification for %q", message)
+		}
+	}
+	if !IsQuotaExhaustedMessage(negative[len(negative)-1]) {
+		t.Error("a free-tier period cap must be classified as exhaustion")
+	}
+}
+
+// Only the free-tier allowance message is worth replaying before its verdict is
+// believed. Everything else that counts as exhaustion is a real balance or
+// billing state that no retry can change.
+func TestMayBeSpuriousQuotaVerdict(t *testing.T) {
+	t.Parallel()
+	positive := []string{
+		`openai: status 402: {"error":{"message":"[429]: {\"type\":\"error\",\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached. Free models work in OpenCode\"}}"}}`,
+		`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}`,
+		`free_tier_limit_exhausted`,
+		`free tier quota reached`,
+	}
+	for _, message := range positive {
+		if !MayBeSpuriousQuotaVerdict(message) {
+			t.Errorf("expected a confirmation for %q", message)
+		}
+		if !IsQuotaExhaustedMessage(message) {
+			t.Errorf("a replayed verdict must still be classified as exhaustion: %q", message)
+		}
+	}
+
+	negative := []string{
+		`openai: status 402: insufficient_quota`,
+		`anthropic: status 402: insufficient credit balance`,
+		`billing_hard_limit_reached`,
+		`status 429: rate limit exceeded`,
+		`status 401: invalid api key`,
+		``,
+	}
+	for _, message := range negative {
+		if MayBeSpuriousQuotaVerdict(message) {
+			t.Errorf("unexpected confirmation for %q", message)
 		}
 	}
 }

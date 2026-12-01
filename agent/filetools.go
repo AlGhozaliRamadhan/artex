@@ -331,8 +331,12 @@ func confinedReadCapture(tc *actool.ToolContext, s string, start int) string {
 		head = s[:cut+1]
 	}
 	next := start + strings.Count(head, "\n") + 1
+	// Name the tool as the model actually sees it: the read tool may be aliased
+	// on the wire (see toolalias.go), and an instruction naming an unlisted tool
+	// sends the model after something it cannot call.
 	return head + fmt.Sprintf(
-		"\n... [Read truncated to fit the output limit. Continue reading the file with Read offset=%d (and an optional limit), or narrow with Grep/`sed -n`.] ...", next)
+		"\n... [Read truncated to fit the output limit. Continue reading the file with %s offset=%d (and an optional limit), or narrow with Grep/`sed -n`.] ...",
+		ToolDisplayName("Read"), next)
 }
 
 // isBinaryData reports a NUL byte in the first chunk, the SDK's heuristic.

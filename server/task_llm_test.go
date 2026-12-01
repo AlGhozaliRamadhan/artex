@@ -54,17 +54,21 @@ func accumulateStreamForTest(ctx context.Context, stream func(context.Context, l
 	return acc.Message(), acc.StopReason, acc.Usage, nil
 }
 
-// withZeroRetryBackoff sets both same-provider ladders (the transient jitter
-// ladder and the long usage-window ladder) to zero for the duration of a
-// (serial) test and returns a restore func for defer.
+// withZeroRetryBackoff sets every same-provider ladder (the transient jitter
+// ladder, the long usage-window ladder, and the quota-verdict confirmation
+// ladder) to zero for the duration of a (serial) test and returns a restore func
+// for defer.
 func withZeroRetryBackoff() func() {
 	prev := sameProviderRetryBackoff
 	prevWindow := quotaWindowBackoff
+	prevVerdict := quotaVerdictBackoff
 	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
 	quotaWindowBackoff = func(int) time.Duration { return 0 }
+	quotaVerdictBackoff = func(int) time.Duration { return 0 }
 	return func() {
 		sameProviderRetryBackoff = prev
 		quotaWindowBackoff = prevWindow
+		quotaVerdictBackoff = prevVerdict
 	}
 }
 
@@ -534,18 +538,17 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 	}
 }
 
-// The OpenCode free tier answers 429 FreeUsageLimitError while its rolling window
-// is spent. That window outlives the sub-second transient ladder, so the call
-// must wait it out on the quota-window ladder and succeed once it clears, rather
-// than dying as a model_error after about 1.5s.
-func TestTaskLLMStreamWaitsOutFreeUsageWindow(t *testing.T) {
+// A per-minute rate limit is a window: it outlives the sub-second transient
+// ladder, so the call must wait it out on the quota-window ladder and succeed
+// once it clears, rather than dying as a model_error after about 1.5s.
+func TestTaskLLMStreamWaitsOutRateLimitWindow(t *testing.T) {
 	defer withZeroRetryBackoff()()
 
 	// More consecutive failures than the default transient ladder survives: only
 	// the quota-window budget can reach the success.
 	provider := &flakyThenOKProvider{
 		failCount: sameProviderStreamRetries + 2,
-		failErr:   fmt.Errorf(`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`),
+		failErr:   fmt.Errorf(`openai: status 429: {"error":{"message":"Rate limit reached for requests per minute (RPM)"}}`),
 		okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "ok"}},
 	}
 	hooks := taskLLMStreamHooks{
@@ -553,19 +556,116 @@ func TestTaskLLMStreamWaitsOutFreeUsageWindow(t *testing.T) {
 			return taskLLMSelection{profileID: 11, provider: provider}, nil
 		},
 		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
-			t.Error("a recoverable usage window must not advance the failover chain")
+			t.Error("a recoverable rate limit must not advance the failover chain")
 			return db.TaskLLMTransition{}, nil
 		},
 	}
 	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
 	if err != nil {
-		t.Fatalf("usage window should have been waited out, got %v", err)
+		t.Fatalf("rate limit should have been waited out, got %v", err)
 	}
 	if provider.calls != sameProviderStreamRetries+3 {
 		t.Fatalf("provider calls=%d, want %d", provider.calls, sameProviderStreamRetries+3)
 	}
 	if len(events) == 0 || events[len(events)-1].Text != "ok" {
 		t.Fatalf("recovered stream missing its committed output: %+v", events)
+	}
+}
+
+// A free-tier period cap is reported as 429. It used to be trusted on the first
+// reply, which was wrong: the same payload has been observed returning 200 on
+// the very next attempt, on a model that kept answering everything else, so a
+// single verdict cost the intent. It is now replayed a bounded number of times
+// before the failover path reports it — a real cap survives every replay and
+// costs a few seconds once, a false one recovers.
+func TestTaskLLMStreamConfirmsFreeTierCapBeforeFailingOver(t *testing.T) {
+	defer withZeroRetryBackoff()()
+
+	capErr := fmt.Errorf(`openai: status 429: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`)
+	provider := &flakyThenOKProvider{
+		failCount: 99,
+		failErr:   capErr,
+		okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "ok"}},
+	}
+	exhausted := 0
+	hooks := taskLLMStreamHooks{
+		current: func(ctx context.Context) (taskLLMSelection, error) {
+			return taskLLMSelection{profileID: 11, provider: provider}, nil
+		},
+		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+			exhausted++
+			return db.TaskLLMTransition{Advanced: true, ChainExhausted: true}, nil
+		},
+	}
+	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	if err == nil {
+		t.Fatal("an exhausted free tier must still surface, not be retried forever")
+	}
+	if want := quotaVerdictConfirms + 1; provider.calls != want {
+		t.Fatalf("provider calls=%d, want %d (verdict + %d confirmation(s))", provider.calls, want, quotaVerdictConfirms)
+	}
+	if exhausted != 1 {
+		t.Fatalf("exhaust calls=%d, want 1", exhausted)
+	}
+}
+
+// The confirmation is for the free-tier allowance message only. A billing or
+// credit verdict is real, so it still fails over on the first reply rather than
+// spending seconds replaying a request that cannot start working.
+func TestTaskLLMStreamDoesNotConfirmBillingVerdicts(t *testing.T) {
+	defer withZeroRetryBackoff()()
+
+	for _, cause := range []string{
+		"openai: status 402: insufficient_quota",
+		"anthropic: status 402: insufficient credit balance",
+		"openai: status 402: billing_hard_limit_reached",
+	} {
+		provider := &flakyThenOKProvider{failCount: 99, failErr: errors.New(cause)}
+		hooks := taskLLMStreamHooks{
+			current: func(ctx context.Context) (taskLLMSelection, error) {
+				return taskLLMSelection{profileID: 11, provider: provider}, nil
+			},
+			exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+				return db.TaskLLMTransition{ChainExhausted: true}, nil
+			},
+		}
+		if _, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks)); err == nil {
+			t.Fatalf("%q was accepted as success", cause)
+		}
+		if provider.calls != 1 {
+			t.Fatalf("%q: provider calls=%d, want 1 (no confirmation for a billing verdict)", cause, provider.calls)
+		}
+	}
+}
+
+// Every same-provider wait must be visible in the transcript. Without it the
+// intent stays "running" with no new activity, so the UI shows a bare
+// "Live streaming…" spinner for the whole ladder.
+func TestTaskLLMStreamReportsEachRetryWait(t *testing.T) {
+	defer withZeroRetryBackoff()()
+
+	provider := &flakyThenOKProvider{
+		failCount: 2,
+		failErr:   errors.New("dial tcp: connection reset by peer"),
+		okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "ok"}},
+	}
+	var notices []string
+	hooks := taskLLMStreamHooks{
+		current: func(ctx context.Context) (taskLLMSelection, error) {
+			return taskLLMSelection{profileID: 11, provider: provider}, nil
+		},
+		exhaust: func(taskLLMSelection, error) (db.TaskLLMTransition, error) {
+			return db.TaskLLMTransition{}, nil
+		},
+		notice: func(_ context.Context, _ taskLLMSelection, attempt int, wait time.Duration, cause error) {
+			notices = append(notices, fmt.Sprintf("%d/%v/%v", attempt, wait, cause))
+		},
+	}
+	if _, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks)); err != nil {
+		t.Fatalf("stream should have recovered, got %v", err)
+	}
+	if len(notices) != 2 {
+		t.Fatalf("notices=%d, want one per retry wait: %v", len(notices), notices)
 	}
 }
 

@@ -87,6 +87,11 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// Tool RAG (off by default): lexical projection of the bound list; only removes.
 	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	// Aliases are applied last, after every name-based lookup above (workflow
+	// decoration, deferred wiring, RAG keep-set), so only what the model sees and
+	// calls changes. See toolalias.go: some gateways reject specific capitalized
+	// tool definitions as a free-tier "usage limit".
+	out = aliasTools(out, ToolAliases())
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}

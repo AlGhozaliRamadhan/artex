@@ -22,6 +22,12 @@ func TestWorkerModelErrorRetrySkipsNoaBudget(t *testing.T) {
 		{"noa budget wrapped twice", fmt.Errorf("worker: %w", fmt.Errorf("%w: estimate", agent.ErrNoaBudget)), false},
 		{"generic model error", errors.New("connection reset by peer"), true},
 		{"task router error", &taskLLMError{taskID: "7", cause: errors.New("insufficient_quota")}, false},
+		// A quota/period cap is deterministic for its period: rerunning the intent
+		// only repeats the rejection, so it must surface after the first stop.
+		{"free tier cap", errors.New(`openai: status 402: {"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`), false},
+		{"free tier cap wrapped", fmt.Errorf("worker: %w", errors.New("insufficient_quota")), false},
+		// An ordinary rate limit is jitter, not a cap — it keeps the rerun behavior.
+		{"rate limit window", errors.New("status 429: rate limit exceeded"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := retryableWorkerModelError(harness.ReasonModelError, tc.err); got != tc.want {

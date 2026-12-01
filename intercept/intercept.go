@@ -79,6 +79,18 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	return f
 }
 
+// TaskEmitterFromCtx returns the emit hook the engine installed for this run, so
+// a layer that only holds the context — the LLM retry loop, which sits below the
+// agent — can report progress into the session transcript. The returned hook
+// already fills in this run's intent id and worker name, so the caller only sets
+// Kind/Summary/Detail. Nil when no task context is installed (tests, chat).
+func TaskEmitterFromCtx(ctx context.Context) func(db.Activity) {
+	if ctx == nil {
+		return nil
+	}
+	return taskEmitFromCtx(ctx)
+}
+
 // targetScopeCtxKey is a separate unexported key type for the target-gate scope.
 type targetScopeCtxKey struct{}
 

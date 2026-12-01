@@ -50,7 +50,7 @@ func (p *sideAgentProvider) Complete(_ context.Context, req llm.CompletionReques
 	p.calls++
 	if p.calls == 1 {
 		input, _ := json.Marshal(map[string]string{"file_path": p.path})
-		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixture-read", Name: "Read", Input: input}}}, "tool_use", llm.Usage{}, nil
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixture-read", Name: ToolDisplayName("Read"), Input: input}}}, "tool_use", llm.Usage{}, nil
 	}
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("main finished")}}, "end_turn", llm.Usage{}, nil
 }
