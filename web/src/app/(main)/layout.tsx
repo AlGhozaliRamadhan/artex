@@ -14,17 +14,22 @@ import {
   type SidebarVariant,
 } from "@/lib/preferences/layout";
 import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
+import { readPreference } from "@/lib/preferences/preferences-storage";
 import { cn } from "@/lib/utils";
 
 import { MainContent } from "./_components/main-content";
 
-// Reads a layout-critical preference from the browser cookie (falls back to the
-// default during static-export prerender where document is unavailable). Kept
-// fully client-side so the app can be statically exported — no Server Actions /
-// next/headers.
-function readPref<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+// Reads a layout-critical preference through the same account-scoped resolution
+// the preference store uses (falls back to the default during static-export
+// prerender where document is unavailable). Kept fully client-side so the app
+// can be statically exported — no Server Actions / next/headers.
+function readPref<T extends string>(
+  key: "sidebar_variant" | "sidebar_collapsible",
+  allowed: readonly T[],
+  fallback: T,
+): T {
   if (typeof document === "undefined") return fallback;
-  const value = getClientCookie(key);
+  const value = readPreference(key);
   return value && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 }
 

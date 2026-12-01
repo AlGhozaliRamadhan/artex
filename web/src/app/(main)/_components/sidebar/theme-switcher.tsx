@@ -24,11 +24,15 @@ export function ThemeSwitcher() {
     const nextTheme = THEME_CYCLE[(currentIndex + 1) % THEME_CYCLE.length];
 
     setThemeMode(nextTheme);
-    void persistPreference("theme_mode", nextTheme);
+    persistPreference("theme_mode", nextTheme);
   };
 
   return (
-    <Button size="icon" onClick={cycleTheme} aria-label={t("Current theme: {theme}. Click to cycle themes", { theme: THEME_LABELS[themeMode] ?? themeMode })}>
+    <Button
+      size="icon"
+      onClick={cycleTheme}
+      aria-label={t("Current theme: {theme}. Click to cycle themes", { theme: THEME_LABELS[themeMode] ?? themeMode })}
+    >
       {/* SYSTEM */}
       <Monitor className="hidden [html[data-theme-mode=system]_&]:block" />
 

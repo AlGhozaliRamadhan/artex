@@ -33,6 +33,17 @@ export type PreferenceValueMap = {
 
 export type PreferenceKey = keyof PreferenceValueMap;
 
+/** Every preference key, in one place, for storage and boot-script code. */
+export const PREFERENCE_KEYS = [
+  "theme_mode",
+  "theme_preset",
+  "font",
+  "content_layout",
+  "navbar_style",
+  "sidebar_variant",
+  "sidebar_collapsible",
+] as const satisfies readonly PreferenceKey[];
+
 /**
  * Layout-critical keys → these affect SSR UI (sidebar shape)
  * so they must be accessible on the server.

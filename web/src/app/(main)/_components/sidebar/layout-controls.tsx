@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { LOCALES, type Locale, locale, setLocale, t } from "@/i18n";
 import { type FontKey, fontOptions } from "@/lib/fonts/registry";
 import type { ContentLayout, NavbarStyle, SidebarCollapsible, SidebarVariant } from "@/lib/preferences/layout";
 import {
@@ -21,7 +22,6 @@ import { persistPreference } from "@/lib/preferences/preferences-storage";
 import { THEME_PRESET_OPTIONS, type ThemeMode, type ThemePreset } from "@/lib/preferences/theme";
 import { applyThemePreset } from "@/lib/preferences/theme-utils";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
-import { type Locale, LOCALES, locale, setLocale, t } from "@/i18n";
 
 export function LayoutControls() {
   const themeMode = usePreferencesStore((s) => s.themeMode);
@@ -43,48 +43,48 @@ export function LayoutControls() {
   const onThemePresetChange = (preset: ThemePreset) => {
     applyThemePreset(preset);
     setThemePreset(preset);
-    void persistPreference("theme_preset", preset);
+    persistPreference("theme_preset", preset);
   };
 
   const onThemeModeChange = (mode: ThemeMode | "") => {
     if (!mode) return;
     setThemeMode(mode);
-    void persistPreference("theme_mode", mode);
+    persistPreference("theme_mode", mode);
   };
 
   const onContentLayoutChange = (layout: ContentLayout | "") => {
     if (!layout) return;
     applyContentLayout(layout);
     setContentLayout(layout);
-    void persistPreference("content_layout", layout);
+    persistPreference("content_layout", layout);
   };
 
   const onNavbarStyleChange = (style: NavbarStyle | "") => {
     if (!style) return;
     applyNavbarStyle(style);
     setNavbarStyle(style);
-    void persistPreference("navbar_style", style);
+    persistPreference("navbar_style", style);
   };
 
   const onSidebarStyleChange = (value: SidebarVariant | "") => {
     if (!value) return;
     setSidebarVariant(value);
     applySidebarVariant(value);
-    void persistPreference("sidebar_variant", value);
+    persistPreference("sidebar_variant", value);
   };
 
   const onSidebarCollapseModeChange = (value: SidebarCollapsible | "") => {
     if (!value) return;
     setSidebarCollapsible(value);
     applySidebarCollapsible(value);
-    void persistPreference("sidebar_collapsible", value);
+    persistPreference("sidebar_collapsible", value);
   };
 
   const onFontChange = (value: FontKey | "") => {
     if (!value) return;
     applyFont(value);
     setFont(value);
-    void persistPreference("font", value);
+    persistPreference("font", value);
   };
 
   const handleRestore = () => {
