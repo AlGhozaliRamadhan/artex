@@ -355,15 +355,19 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 			// the real cause rather than reporting every wait as a rate limit — the
 			// distinction is what tells the operator whether to wait or to switch.
 			//
-			// The free-tier allowance verdict is named for what it is: the gateway
-			// throttling a large request. Calling it a quota kept telling the operator
-			// the account was out of allowance while the retry was already succeeding.
+			// The free-tier allowance verdict is reported as what it is: a 429 from
+			// the gateway. Whether it means "this request is too large" or "the
+			// account's window is closed" cannot be told from one reply, and claiming
+			// the former is what made a closed account read like a throttle.
 			var summary string
 			switch {
 			case agent.IsQuotaWindowMessage(cause.Error()):
 				summary = fmt.Sprintf("Provider rate limit; retrying in %s (attempt %d)", wait.Round(time.Second), attempt+1)
 			case agent.MayBeSpuriousQuotaVerdict(cause.Error()):
-				summary = fmt.Sprintf("Provider throttling large requests; retrying in %s (attempt %d)", wait.Round(time.Second), attempt+1)
+				// Name what came back, not what it means. The same verdict arrives
+				// when a large request is throttled and when the account's window is
+				// genuinely closed, and the two are indistinguishable from one reply.
+				summary = fmt.Sprintf("Provider free-tier 429; retrying in %s (attempt %d)", wait.Round(time.Second), attempt+1)
 			default:
 				summary = fmt.Sprintf("LLM call failed (provider error), retrying in %s (attempt %d)", wait.Round(time.Second), attempt+1)
 			}
@@ -1084,15 +1088,15 @@ func (s *Server) emitLLMQuotaStop(ctx context.Context, selection taskLLMSelectio
 		profileID = selection.healthProfileID
 	}
 	label := llmAuditProfileLabel(s.llmAuditProfile(profileID))
-	// A free-tier allowance verdict is not a depleted account: the same request is
-	// served on replay seconds later, so it is reported as throttling and parked
-	// briefly rather than as an exhausted quota with nothing left to fail over to.
-	// Calling it "quota exhausted" in red was the row the operator kept reading as
-	// "the LLM is limited" while the task was in fact recovering.
+	// A free-tier allowance verdict is not by itself a depleted account, so this
+	// row does not claim one. It says what happened: every replay was refused. That
+	// is true both for a throttle that outlasted a 19-second ladder and for a window
+	// that is genuinely closed. Previously this path reported "quota exhausted, no
+	// other profile to fail over to" in red, which read as a dead account.
 	summary := fmt.Sprintf("%s quota exhausted, no other profile to fail over to", label)
 	isErr := true
 	if agent.MayBeSpuriousQuotaVerdict(cause.Error()) {
-		summary = fmt.Sprintf("%s is throttling large requests (free-tier allowance verdict); parked briefly and retried automatically", label)
+		summary = fmt.Sprintf("%s returned a free-tier 429 on every retry; parked and retried automatically", label)
 		isErr = false
 	}
 	if emit := intercept.TaskEmitterFromCtx(ctx); emit != nil {

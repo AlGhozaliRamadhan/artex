@@ -93,10 +93,23 @@ Narrowed deliberately: `agent.MayBeSpuriousQuotaVerdict` matches only the allowa
 confirmation changed the behaviour of five existing tests that encode an immediate failover for
 insufficient quota, and it would have delayed the one verdict that is genuinely terminal.
 
-**Backstop:** if a cap verdict does trip the breaker, the intent parks with
-`db.IntentBlockedLLMQuota` instead of passing silently, and `server/quota_auto_retry.go` reopens it
-after 10 minutes via `ReopenIntentsBlockedBefore` (gated on `completed_at`, database clock). That is
-a safety net, not the fix.
+**Backstop:** if a cap verdict does trip the breaker, the intent parks instead of passing silently —
+`db.IntentBlockedLLMQuota` reopens after 10 minutes, and the free-tier allowance class parks under
+its own `db.IntentBlockedLLMThrottle` reason, which `server/quota_auto_retry.go` reopens after one.
+Both are gated on `completed_at` (database clock). That is a safety net, not the fix.
+
+**Cause 3: the window really is closed.** Measured 2026-12-02 at 00:00 local, after every mechanism
+above was already in place: a 48 KB chat request was refused, the 2 s / 5 s / 12 s ladder ran to
+exhaustion (four calls over twenty seconds, `llm_records` ids 226-229), and a 40-byte completion sent
+directly to the gateway was refused with the same `FreeUsageLimitError`. The 9router ledger showed
+1.16M prompt tokens for that local day before the gate shut, against 34.4M the day before.
+
+One probe separates this from cause 2: post a trivial completion. If a body that small is refused
+too, the account's window is closed and nothing in this document applies — no replay, no tool rename,
+no payload trim changes it. Park the work and wait for the window.
+
+That is why the transcript wording does not name a cause: it reports that the profile returned a
+free-tier 429 on every retry, which is true whether the request was too large or the account is out.
 
 ---
 
@@ -108,7 +121,7 @@ a safety net, not the fix.
 | the failing body returns 200 verbatim on replay | the verdict is not a function of the request |
 | the same body with one tool renamed returns 200 | a name, not load, decides it |
 | 24 tiny requests 1 s apart: 0 failures | not a requests-per-minute limit |
-| the operator's own chat on the same model and key worked throughout | not an account-wide allowance |
+| the operator's own chat on the same model and key worked throughout | not an account-wide allowance *at that time* — cause 3 is the exception |
 | no `llm_quota_exhausted` rows and no parked intents after the fix | the cap is not actually being consumed |
 
 One caveat worth keeping honest: the free tier does throttle a real fraction of large calls. What is
