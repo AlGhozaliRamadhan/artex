@@ -361,42 +361,16 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
-	if err := d.seedDefaultAssetInterceptRules(); err != nil {
-		return fmt.Errorf("seed asset intercept rules: %w", err)
-	}
+	// The built-in asset blocklist (.gov / .gov.cn / .edu / .edu.cn fuzzy-domain
+	// seeds) is gone: it matched every host under those suffixes, including
+	// in-scope bug-bounty targets such as monash.edu, and a task-level allow rule
+	// cannot override a global block (EvaluateAssetGate checks blocks first).
+	// Asset blocking is now opt-in per deployment (System -> Asset Interception)
+	// or per task; a fresh database starts with an empty list.
 	if err := d.seedTargetGateExemptions(); err != nil {
 		return fmt.Errorf("seed target-gate exemptions: %w", err)
 	}
 	return nil
-}
-
-// seedDefaultAssetInterceptRules inserts the built-in asset blocklist (fuzzy
-// domain matches for government / education sites) once on first startup. Gated
-// by a settings flag so a user's later disable/delete is never resurrected on
-// restart — same policy as the intercept-rule seed.
-func (d *DB) seedDefaultAssetInterceptRules() error {
-	if v, _, _ := d.GetSetting("asset_intercept_default_rules_v1"); v == "done" {
-		return nil
-	}
-	rules := []struct {
-		kind    string
-		pattern string
-		note    string
-	}{
-		{"fuzzy_domain", ".gov", "[built-in] Government websites (.gov)"},
-		{"fuzzy_domain", ".gov.cn", "[built-in] Government websites (.gov.cn)"},
-		{"fuzzy_domain", ".edu", "[built-in] Education websites (.edu)"},
-		{"fuzzy_domain", ".edu.cn", "[built-in] Education websites (.edu.cn)"},
-	}
-	for _, r := range rules {
-		if _, err := d.Exec(`
-INSERT INTO asset_intercept_rules(enabled, kind, pattern, note, builtin)
-VALUES (true, $1, $2, $3, true)
-ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
-			return fmt.Errorf("asset rule %q: %w", r.pattern, err)
-		}
-	}
-	return d.SetSetting("asset_intercept_default_rules_v1", "done")
 }
 
 // builtinSkillVisibility maps a shipped skill's directory name → the built-in
