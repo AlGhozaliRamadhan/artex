@@ -1,0 +1,109 @@
+# Podman on Windows, standalone compose file.
+#
+#   podman compose -f compose.podman.yml up -d --build
+#
+# This is not an overlay: run it on its own, not layered over docker-compose.yml.
+# Requires a compose provider for Podman (`podman-compose` or `docker-compose` on
+# PATH). If you do not have one, use scripts/podman.ps1 instead; it drives the same
+# two containers with plain `podman` commands and waits for health.
+#
+# Why host networking: Podman on Windows runs containers in a WSL-backed podman
+# machine. With WSL mirrored networking (.wslconfig: networkingMode=mirrored) that
+# VM shares Windows' interfaces and loopback, so a container on the machine's host
+# network reaches 9router at http://127.0.0.1:20128/v1 exactly as .env configures
+# it, and egress follows the machine's real connection (Wi-Fi, WARP, VPN) instead
+# of a separate NAT network. Nothing is written to the Wi-Fi adapter: no static
+# IP, no DNS server, no route.
+#
+# Consequence: a listener bound to 127.0.0.1 inside the VM is NOT visible to
+# Windows, so ARTEX binds 0.0.0.0:8787/8788 inside the VM. Windows reaches them
+# on 127.0.0.1; the Windows/Hyper-V firewall still blocks unsolicited inbound
+# from the LAN by default.
+#
+# Why named volumes: host bind mounts from /mnt/d are world-writable and ignore
+# chmod on this backend, which trips ARTEX's fail-closed agent-isolation
+# self-test. Volumes live on the VM's ext4 filesystem, where the server's
+# chown/chmod take effect, so isolation stays ENABLED.
+services:
+  postgres:
+    image: postgres:16-alpine
+    network_mode: host
+    # Loopback only, so the database is not reachable from the LAN.
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-artex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Please set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-artex}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Rewrites the image's loopback "trust" rules to scram-sha-256: on host
+      # networking the agent executor reaches the database from 127.0.0.1, and
+      # the isolation self-test refuses a passwordless loopback session.
+      - ./docker/wsl/pg-hba-scram.sh:/docker-entrypoint-initdb.d/zz-pg-hba-scram.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  artex:
+    build:
+      context: .
+      # Build steps reach npm/Go/GitHub; the podman bridge timed out against some
+      # CDNs from this host, so build in the machine's host netns.
+      network: host
+      args:
+        ARTEX_VERSION: ${ARTEX_VERSION:-dev}
+    image: artex:local
+    network_mode: host
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # The image CMD is ":8787"/":8788" (all interfaces). Host networking would
+    # publish that on the mirrored LAN IP, but Windows only sees 0.0.0.0 binds
+    # through the mirror, so keep all interfaces here and let the firewall hold
+    # the LAN side.
+    command: ["-addr", "0.0.0.0:8787", "-proxy", "0.0.0.0:8788"]
+    environment:
+      ARTEX_PG_HOST: 127.0.0.1
+      ARTEX_PG_PORT: "5432"
+      ARTEX_PG_USER: ${POSTGRES_USER:-artex}
+      ARTEX_PG_PASSWORD: ${POSTGRES_PASSWORD:?Please set POSTGRES_PASSWORD in .env}
+      ARTEX_PG_DBNAME: ${POSTGRES_DB:-artex}
+      ARTEX_PG_SSLMODE: disable
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-}
+      ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
+      ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
+      ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
+      ARTEX_LLM_PRIVATE_ENDPOINTS: ${ARTEX_LLM_PRIVATE_ENDPOINTS:-}
+      ARTEX_JWT_KEY_DIR: /app/keys
+      ARTEX_SKILL_DIR: /app/skills
+      ARTEX_SECRET_KEY: ${ARTEX_SECRET_KEY:-}
+      ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-}
+      ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-}
+      ARTEX_UPDATE_CHECK: ${ARTEX_UPDATE_CHECK:-}
+      ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-}
+      ARTEX_TARGET_USER_AGENT: ${ARTEX_TARGET_USER_AGENT:-}
+      ARTEX_TASK_BUDGET_TOKENS: ${ARTEX_TASK_BUDGET_TOKENS:-}
+      ARTEX_TASK_BUDGET_TURNS: ${ARTEX_TASK_BUDGET_TURNS:-}
+      ARTEX_INTENT_BUDGET_TOKENS: ${ARTEX_INTENT_BUDGET_TOKENS:-}
+      ARTEX_INTENT_BUDGET_TURNS: ${ARTEX_INTENT_BUDGET_TURNS:-}
+    volumes:
+      - data:/app/data
+      - keys:/app/keys
+      - skills:/app/skills
+
+volumes:
+  pgdata:
+    name: artex-pgdata
+  data:
+    name: artex-data
+  keys:
+    name: artex-keys
+  skills:
+    name: artex-skills

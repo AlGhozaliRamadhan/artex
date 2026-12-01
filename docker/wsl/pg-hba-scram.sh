@@ -1,6 +1,7 @@
 #!/bin/sh
-# Postgres runs on the WSL host network (see docker-compose.wsl.yml), so the
-# agent executor's TCP connections to 127.0.0.1:5432 arrive from 127.0.0.1/::1.
+# Postgres runs on the host network (see docker-compose.wsl.yml and
+# compose.podman.yml), so the agent executor's TCP connections to
+# 127.0.0.1:5432 arrive from 127.0.0.1/::1.
 #
 # The image's pg_hba.conf trusts those two loopback ranges. Setting
 # POSTGRES_HOST_AUTH_METHOD=scram-sha-256 only rewrites the catch-all

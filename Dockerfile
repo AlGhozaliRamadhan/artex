@@ -307,6 +307,16 @@ COPY skills/ /app/skills/
 # writable by others". Directories 0755, files 0644: no skill needs an exec bit.
 RUN find /app/skills -type d -exec chmod 0755 {} + \
     && find /app/skills -type f -exec chmod 0644 {} +
+# Curated SecLists subset (MIT), baked at a fixed path so directory/parameter/credential
+# brute force works under an egress allowlist that blocks github.com at scan time. The
+# full SecLists tree is ~1 GB; this is the web-recon and small-credential slice, ~2.5 MB.
+# /usr/share/wordlists is the path most tools and skills assume, so it links to the real
+# tree rather than duplicating it — the same shape as the baked nuclei templates above.
+# Files 0644: nothing here needs an exec bit.
+COPY wordlists/ /opt/wordlists/
+RUN find /opt/wordlists -type f -exec chmod 0644 {} + \
+    && mkdir -p /usr/share \
+    && ln -sfn /opt/wordlists /usr/share/wordlists
 # persistence points: data/ (traffic index, task files, transcripts) and keys/ (jwt.key, secret.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]
 EXPOSE 8787 8788

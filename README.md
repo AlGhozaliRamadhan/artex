@@ -63,6 +63,10 @@ docker compose logs artex | grep "Setup token"
 > `docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d --build`. Without it the
 > `artex` container crash-loops on the isolation self-test. See
 > [Docker Desktop on Windows and macOS](#docker-desktop-on-windows-and-macos).
+>
+> **On Podman for Windows**, use `.\scripts\podman.ps1 up` instead: it runs the stack with plain
+> `podman` commands and keeps a local LLM router on `127.0.0.1` reachable without touching the
+> Wi-Fi adapter. See [Podman on Windows](#podman-on-windows-mirrored-networking-no-managed-wsl-distro).
 
 > Multi-arch release images (`linux/amd64`, `linux/arm64`) are published to GitHub Container
 > Registry at `ghcr.io/baarai/artex` from the next tagged release; v0.7.0 predates the publish
@@ -463,6 +467,51 @@ volume is created; editing a skill then means refreshing the volume
 rather than a live host edit. **Native-Linux installs do not need this overlay** — there host bind
 mounts work, so the default `docker-compose.yml` already passes the self-test and keeps your `./data`,
 `./keys` and `./skills` directories on the host.
+
+#### Podman on Windows (mirrored networking, no managed WSL distro)
+
+Podman on Windows runs containers inside a WSL-backed `podman machine`, not inside a distro you
+manage. `scripts/podman.ps1` drives the stack with plain `podman` commands, so no compose provider
+is needed:
+
+```powershell
+.\scripts\podman.ps1 up        # build if needed, start PostgreSQL + ARTEX, wait until healthy
+.\scripts\podman.ps1 check     # verify networking, the LLM endpoint, the UI and the isolation self-test
+.\scripts\podman.ps1 down      # stop everything and power the VM down; add -Purge to delete volumes
+```
+
+`down` stops the `podman machine` as well, so the WSL VM (and the RAM it holds) goes away when
+ARTEX is not in use; it is left alone if another project still has containers running there
+(`-KeepMachine` keeps it up regardless). Nothing starts at login: no scheduled task, no Run key, no
+startup entry, and the containers carry no restart policy, so the VM only comes up when you run
+`up`/`start`.
+
+`scripts\podman\artex.ps1` is the same engine with plain words, for a PATH entry or a shortcut:
+`artex start`, `artex stop`, `artex open`, `artex setup`, `artex token`, `artex llm`, `artex check`,
+`artex logs [n]`, `artex follow`, `artex shell`, `artex build`. With no argument it prints the status.
+Add `-v` to any of them to echo every `podman` command the launcher runs.
+
+It differs from the Docker files in three ways, each forced by the backend:
+
+- **Host networking inside the machine.** With `networkingMode=mirrored` in
+  `%USERPROFILE%\.wslconfig` (the script checks it and prints the exact line to add if it is
+  missing), the machine shares Windows' interfaces *and* loopback. ARTEX therefore reaches a local
+  LLM router at `http://127.0.0.1:20128/v1` exactly as `.env` configures it, and outbound traffic
+  follows the machine's real connection (Wi-Fi, WARP, VPN) instead of a separate NAT network with
+  its own path. Nothing is added to the Wi-Fi adapter: no static IP, no DNS server, no route.
+- **`0.0.0.0` inside the VM.** Windows cannot see a `127.0.0.1`-bound listener inside the machine,
+  so ARTEX and its recording proxy bind all interfaces there; Windows still reaches them on
+  `127.0.0.1:8787` and `127.0.0.1:8788`. Unsolicited inbound from the LAN stays blocked by the
+  Windows/Hyper-V firewall default; `-LanLockdown` adds explicit block rules (needs an elevated
+  shell).
+- **Named volumes** for `/app/data`, `/app/keys` and `/app/skills`, for the same isolation-self-test
+  reason as the Docker Desktop overlay. They are not browsable at the project path; back them up
+  with `podman volume export artex-data -o artex-data.tar` (same for `artex-keys`, `artex-skills`,
+  `artex-pgdata`).
+
+`compose.podman.yml` describes the same stack for `podman-compose` (`podman compose -f
+compose.podman.yml up -d --build`); it requires a compose provider on `PATH`, which the script does
+not.
 
 For remote MCP you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
 Legacy SSE servers usually establish the event stream with `GET /sse` and receive JSON-RPC over
