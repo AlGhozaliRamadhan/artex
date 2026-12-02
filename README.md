@@ -590,7 +590,8 @@ runtime supports it.
 "LLM Configuration" page, which can also add a local Ollama server as a keyless provider (format
 "Ollama", default base URL `http://127.0.0.1:11434/v1`). Optional:
 `ARTEX_LLM_PROVIDER` (`anthropic | openai | openai-responses | ollama | bedrock-gateway`), `ARTEX_LLM_MODEL`,
-`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`.
+`ARTEX_LLM_BASE_URL`, `ARTEX_LLM_PROXY`, `ARTEX_LLM_SESSION_HEADER` (header carrying the session id;
+set it to `x-opencode-session` for opencode zen behind 9router, which keys its free allowance to it).
 
 **Base URL gotcha**: for the Anthropic format, enter the host **without** `/v1` (for example
 `https://api.anthropic.com`); ARTEX appends `/v1/messages`. OpenAI-format providers append

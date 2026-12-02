@@ -1,8 +1,9 @@
 # An LLM 429 is not proof of a rate limit
 
 Read this before changing anything about model selection, backoff, or the tool list because ARTEX
-"hit a quota". In this deployment the provider returns a free-tier-exhausted 429 for two reasons that
-have nothing to do with usage, and the cheap fix is on the request, not on the model.
+"hit a quota". In this deployment the provider returns a free-tier-exhausted 429 for several reasons
+that have nothing to do with how much the account has used, and the cheap fix is on the request, not
+on the model.
 
 Incident: observed 2026-11-30 / 2026-12-01 against 9router (`http://127.0.0.1:20128/v1`, model
 `artex-main`, which fronts opencode zen). Every number below was measured against that endpoint.
@@ -104,12 +105,67 @@ exhaustion (four calls over twenty seconds, `llm_records` ids 226-229), and a 40
 directly to the gateway was refused with the same `FreeUsageLimitError`. The 9router ledger showed
 1.16M prompt tokens for that local day before the gate shut, against 34.4M the day before.
 
-One probe separates this from cause 2: post a trivial completion. If a body that small is refused
-too, the account's window is closed and nothing in this document applies — no replay, no tool rename,
-no payload trim changes it. Park the work and wait for the window.
+One probe separates this from cause 2: post a trivial completion. A refusal on a body that small means
+no replay, tool rename, or payload trim will help — but it does not by itself mean the balance is
+empty, because the gate can also be refusing a *new session* (cause 4). Read cause 4 first: if the
+profile sends an admitted session and a trivial body is still refused, the window is closed and the
+work should be parked until it reopens.
 
 That is why the transcript wording does not name a cause: it reports that the profile returned a
-free-tier 429 on every retry, which is true whether the request was too large or the account is out.
+free-tier 429 on every retry, which is true whether the request was too large, the session was not
+admitted, or the account is out.
+
+---
+
+## Cause 4: the free tier admits a session, not a request
+
+Measured 2026-12-02 00:30 local, with the same closed window as cause 3: the operator's OpenCode chat
+kept completing on the same key, base URL and model (`artex-main`), with 160k-token prompts, while a
+40-byte curl to the same endpoint was refused. Same credentials, opposite outcomes — so the account
+was not uniformly out. The difference was one header.
+
+9router's `opencode-zen` adapter reads `x-opencode-session` and forwards it only if it matches
+
+```
+^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$
+```
+
+Anything else is discarded, and the adapter derives an id of its own: a hash of the first 50
+characters of the first assistant message when the body has one, otherwise a random id. ARTEX sent no
+such header at all (the live profile's `session_header_key` was empty), and ARTEX's own ids
+(`conv-13`, `exp2-worker-i1`) do not match the shape even when it does. The consequence: the first
+turn of every conversation — the planner's first call for a task included — arrived with a random
+session id, and so did any turn after a compaction changed the first assistant message.
+
+Measured on one 40-byte body, same minute:
+
+| Request | Result |
+|---|---|
+| 40 B, no header | 429 `FreeUsageLimitError` |
+| 40 B, `x-opencode-session: ses_0123456789abAbCdEfGhIjKlMn` (well-formed, never seen) | 429 |
+| 40 B, `x-opencode-session: ses_dce744ac6ffe9CZSd3UpuDW42u` (the live chat's id) | **200** |
+| 48 KB ARTEX payload, no header | 429 |
+
+So the gate is keyed to the session: an admitted identity keeps being served, and while the free window
+is closed a new one is not. ARTEX, with no header, had no identity of its own: the first call of every
+conversation carried a random id, and a later turn kept it only while the first assistant message
+stayed unchanged.
+
+**Fix:** `agent/session_header.go` maps ARTEX's session id onto zen's shape deterministically
+(SHA-256 → `ses_<12 hex><14 base62>`), applied in `quotaAwareTransport` only when the configured
+header is `x-opencode-session`; every other header still carries the id verbatim. The profile sets
+`session_header_key = x-opencode-session` (or `ARTEX_LLM_SESSION_HEADER` on the environment path).
+The connection test now derives a stable id per endpoint instead of a random one per click, for the
+same reason.
+
+**What this does not do.** It does not create allowance. While the window is closed for new sessions,
+a conversation that was never admitted is still refused; a conversation that starts while the window
+is open now keeps its identity for its whole life, including after the window shuts. That is exactly
+why the operator's chat survived and ARTEX did not.
+
+**Diagnostic value.** The 429 also carries `retry-after` (measured: 26384 seconds). It is not honoured
+by the 1-minute throttle reopen on purpose: the sweeper's single replay is a cheap probe, and the
+window has been observed to reopen long before a provider's advertised backoff.
 
 ---
 
@@ -122,6 +178,7 @@ free-tier 429 on every retry, which is true whether the request was too large or
 | the same body with one tool renamed returns 200 | a name, not load, decides it |
 | 24 tiny requests 1 s apart: 0 failures | not a requests-per-minute limit |
 | the operator's own chat on the same model and key worked throughout | not an account-wide allowance *at that time* — cause 3 is the exception |
+| the same 40-byte body is 200 with an admitted `x-opencode-session` and 429 without it | the gate is per session, not per request or per account (cause 4) |
 | no `llm_quota_exhausted` rows and no parked intents after the fix | the cap is not actually being consumed |
 
 One caveat worth keeping honest: the free tier does throttle a real fraction of large calls. What is
@@ -144,6 +201,10 @@ a model change or a task stall.
    the server log line `reported quota exhausted, confirming on the same provider after 2s (n/3)`.
 5. **Confirm nothing parked.** `select count(*) from exploration_nodes where blocked_reason like '%quota%';`
    A non-zero count after 10 minutes means the sweeper is not running (`server/server.go` starts it).
+6. **Check the session header.** `select name, session_header_key from llm_profiles;` must show
+   `x-opencode-session` for this gateway. If it does, confirm the recorded request carried a
+   `ses_`-shaped value; if the value is absent or another shape, 9router mints a new session per call
+   and cause 4 is in play, not the allowance.
 
 The transport also logs once per tool-carrying request that receives a cap verdict, listing all 46
 names (`warnRejectedToolDefinitions`). That line distinguishes "a blocked definition" from "a verdict
@@ -173,7 +234,8 @@ worth replaying" without a database query.
 |---|---|
 | `agent/toolalias.go` | alias table, env parsing, `aliasTools`, `ToolDisplayName`, `warnRejectedToolDefinitions` |
 | `agent/assembly.go` | applies the aliases last in `AugmentTools` |
-| `agent/provider.go` | `IsQuotaExhaustedMessage`, `freeTierAllowanceVerdict`, `MayBeSpuriousQuotaVerdict`, 429→402 normalisation |
+| `agent/provider.go` | `IsQuotaExhaustedMessage`, `freeTierAllowanceVerdict`, `MayBeSpuriousQuotaVerdict`, 429→402 normalisation, session header injection |
+| `agent/session_header.go` | maps ARTEX's session id onto zen's `ses_…` shape for `x-opencode-session` |
 | `agent/quota_confirm.go` | the 2/5/12 s ladder, `ConfirmQuotaVerdicts` provider wrapper used by `ChatAgent` |
 | `server/task_llm.go` | `quotaVerdictConfirms`, `quotaVerdictBackoff`, `confirmQuotaVerdict`, both retry courses (ladder delegated to `agent/quota_confirm.go`) |
 | `server/quota_auto_retry.go` | 10-minute sweeper that reopens intents parked for quota |

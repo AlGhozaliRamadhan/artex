@@ -227,6 +227,7 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
 //	ARTEX_LLM_BASE_URL = endpoint        (optional; ollama defaults to localhost:11434/v1)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
+//	ARTEX_LLM_SESSION_HEADER = header name carrying the session id (optional)
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials (unused for ollama)
 func FromEnv() (Config, bool) {
 	// Case- and space-insensitive: "Ollama" used to miss every case below and
@@ -250,6 +251,9 @@ func FromEnv() (Config, bool) {
 		BaseURL: os.Getenv("ARTEX_LLM_BASE_URL"),
 		Model:   os.Getenv("ARTEX_LLM_MODEL"),
 		Proxy:   strings.TrimSpace(os.Getenv("ARTEX_LLM_PROXY")),
+		// A gateway that keys conversations by header (opencode zen behind 9router)
+		// needs one; empty keeps the header off.
+		SessionHeaderKey: strings.TrimSpace(os.Getenv("ARTEX_LLM_SESSION_HEADER")),
 		// Streaming by default; ARTEX_LLM_STREAM=false/0/off explicitly switches to
 		// non-streaming.
 		Stream: !isFalsy(os.Getenv("ARTEX_LLM_STREAM")),
@@ -546,7 +550,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// a session-keyed prompt cache wants. Skipped when no session id is present.
 	if t.sessionHeaderKey != "" {
 		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
-			req.Header.Set(t.sessionHeaderKey, sid)
+			req.Header.Set(t.sessionHeaderKey, sessionHeaderValue(t.sessionHeaderKey, sid))
 		}
 	}
 	// Custom User-Agent: override only when configured, so an empty value keeps the
@@ -732,11 +736,12 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// nobody attaches a session id to the context. For endpoints configured with a
 	// SessionHeaderKey (e.g. opencode zen mandates the x-opencode-session header and
 	// rejects with 400 MissingSessionID without it), this caused the "conversations
-	// work, but clicking test gives a 400" discrepancy. Here we attach a one-time
-	// random session id so the test uses the exact same header logic as a real
-	// conversation; endpoints without a SessionHeaderKey don't read it, no side
-	// effects.
-	ctx = transcript.WithSessionID(ctx, "conntest-"+transcript.NewSessionID())
+	// work, but clicking test gives a 400" discrepancy. The id is derived from the
+	// endpoint rather than random: a free tier admits a session once and then refuses
+	// new ones while its window is closed, so a fresh id per click made the test fail
+	// on exactly the endpoints that still answered conversations. One stable id per
+	// endpoint gives the test its own identity, admitted the first time it is used.
+	ctx = transcript.WithSessionID(ctx, "conntest-"+c.BaseURL+"\x00"+c.Model)
 	start := time.Now()
 	// MaxTokens must be generous: reasoning models (e.g. deepseek-v4-pro) emit a long
 	// stretch of thinking before answering (measured ~2900 tokens even for a one-word
