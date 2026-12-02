@@ -179,15 +179,15 @@ var toolRejectWarned sync.Once
 // definitions reports it as an exhausted free tier, the transport normalizes
 // that to 402, and the intent parks; without this note the operator reasonably
 // concludes the account is out of quota while the model is serving every request
-// that carries no tools. Logged once per process: the condition is a fixed
-// property of the definition, not a transient event worth reporting per call.
+// that carries no tools. Logged once per process: a blocked definition is a fixed
+// property of the name, not a transient event worth reporting per call.
 //
-// The message names both readings on purpose. A cap verdict on a request that
-// carries tools is either a blocked definition (a fixed property of the name, so
-// it fails every single time) or a verdict that is simply wrong (the same request
-// is served on replay). The tool list is logged so the two can be told apart:
-// if every name listed is already the aliased one, the aliases are doing their
-// job and the cap is being confirmed by replay rather than believed.
+// The message names all three readings on purpose, because they are told apart by
+// what the next line says rather than by this one. A spent session (the free
+// tier's allowance is per session and a large turn exhausts it) is followed by
+// "rotated zen session" and the replay succeeds on a fresh id. A blocked
+// definition fails every time, even after rotation, and is fixed by renaming it
+// through the alias table. A false verdict is served on replay with no rotation.
 func warnRejectedToolDefinitions(body string) {
 	names := toolNames(body)
 	if len(names) == 0 {
@@ -195,8 +195,9 @@ func warnRejectedToolDefinitions(body string) {
 	}
 	toolRejectWarned.Do(func() {
 		slog.Warn("[llm] provider reported a free-tier usage limit on a request carrying tool definitions — "+
-			"either a blocked tool definition (fails every time; rename it with "+
-			toolAliasEnv+"=Name=Alias) or a cap verdict that is not true (recovered on replay)",
+			"a spent session (allowance is per session; the id is rotated and the replay continues), "+
+			"a blocked tool definition (fails every time, even after rotation; rename it with "+
+			toolAliasEnv+"=Name=Alias), or a cap verdict that is not true (recovered on replay)",
 			"tools", len(names), "names", strings.Join(names, ", "))
 	})
 }

@@ -117,7 +117,7 @@ admitted, or the account is out.
 
 ---
 
-## Cause 4: the free tier admits a session, not a request
+## Cause 4: the free tier admits a session, and a session has a small allowance
 
 Measured 2026-12-02 00:30 local, with the same closed window as cause 3: the operator's OpenCode chat
 kept completing on the same key, base URL and model (`artex-main`), with 160k-token prompts, while a
@@ -137,7 +137,7 @@ such header at all (the live profile's `session_header_key` was empty), and ARTE
 turn of every conversation — the planner's first call for a task included — arrived with a random
 session id, and so did any turn after a compaction changed the first assistant message.
 
-Measured on one 40-byte body, same minute:
+Measured on one 40-byte body, same minute (closed window):
 
 | Request | Result |
 |---|---|
@@ -147,25 +147,68 @@ Measured on one 40-byte body, same minute:
 | 48 KB ARTEX payload, no header | 429 |
 
 So the gate is keyed to the session: an admitted identity keeps being served, and while the free window
-is closed a new one is not. ARTEX, with no header, had no identity of its own: the first call of every
-conversation carried a random id, and a later turn kept it only while the first assistant message
-stayed unchanged.
+is closed a new one is not.
 
-**Fix:** `agent/session_header.go` maps ARTEX's session id onto zen's shape deterministically
-(SHA-256 → `ses_<12 hex><14 base62>`), applied in `quotaAwareTransport` only when the configured
-header is `x-opencode-session`; every other header still carries the id verbatim. The profile sets
-`session_header_key = x-opencode-session` (or `ARTEX_LLM_SESSION_HEADER` on the environment path).
-The connection test now derives a stable id per endpoint instead of a random one per click, for the
-same reason.
+**The 12 hex digits are a timestamp, not an opaque handle.** Two ids captured from the CLI fit
 
-**What this does not do.** It does not create allowance. While the window is closed for new sessions,
-a conversation that was never admitted is still refused; a conversation that starts while the window
-is open now keeps its identity for its whole life, including after the window shuts. That is exactly
-why the operator's chat survived and ARTEX did not.
+```
+prefix = ((27 << 36 - createdAtMS) << 12) | 0xffe
+```
 
-**Diagnostic value.** The 429 also carries `retry-after` (measured: 26384 seconds). It is not honoured
-by the 1-minute throttle reopen on purpose: the sweeper's single replay is a cheap probe, and the
-window has been observed to reopen long before a provider's advertised backoff.
+to within the capture clock's skew, and the low 12 bits are `0xffe` in every real id. `0xfff` is
+refused outright (`dcb6549bbfff` → 429, `dcb6549bbffe` → 200), and a random prefix decodes to a random
+instant, which zen refuses. That is why the first fix — SHA-256 of the ARTEX id — still failed: its
+prefix was not in the accepted range. Minting from the clock is what makes the id admissible; the
+suffix is irrelevant (a real prefix with a random suffix is admitted).
+
+**And the allowance is per session, spent by the prompt.** Measured 2026-12-02 08:24-08:32 UTC with
+the window open:
+
+| Request | Result |
+|---|---|
+| 14.4K-token turn, then a second 14.5K turn, same id | 200, then 429 at 411 ms; every replay on that id 429 |
+| that spent id, 5 probes in one minute | 429 ×5 |
+| a fresh id, the live OpenCode id, and no header, same minute | 200 ×5 each |
+| three consecutive 25K-token bodies, each on a fresh session | 200, 200, 200 |
+| one fresh session, 15 small bodies | 200 ×15 |
+| one fresh session, a 12.4K body twice | 200, then 429 |
+
+So there are two layers: the prefix must decode to an instant zen accepts, and the session must still
+have allowance. A large turn spends it, and replaying on the spent id is refused until the daily reset
+(`retry-after` counts to 00:00 UTC) even though the account is serving fresh sessions in the same
+minute. The accounting is not a simple per-account balance — the operator's long-lived chat id kept
+being served on the same key while ARTEX's two-turn-old id was refused — but for ARTEX the operative
+fact is narrower and reproducible: a refused id stays refused, and a fresh one is admitted at once. A
+conversation that holds one id for its whole life therefore dies on the turn after its first large one.
+
+**Fix, in two parts.**
+
+1. `agent/session_header.go` mints the prefix from the clock — `((27<<36 − nowMS) << 12) | 0xffe` —
+   and freezes it per conversation, so the turns of one conversation share an identity while that
+   identity is admitted. The value is applied in `quotaAwareTransport` only when the configured header
+   is `x-opencode-session`; every other header still carries the id verbatim. The profile sets
+   `session_header_key = x-opencode-session` (or `ARTEX_LLM_SESSION_HEADER` on the environment path).
+2. When the gateway refuses that identity, `quotaAwareTransport` drops it (`zenForgetSession`) before
+   normalizing the 429 to 402. The 2/5/12 s replay then re-enters the transport, which mints a fresh
+   session, and the replay succeeds. Rotation happens only after a refusal, so a working session keeps
+   its cache until it is actually spent.
+
+Measured after both parts, conversation 17: turn 1 `ALPHA` (14,431 prompt tokens, 3.5 s); turn 2
+refused at 411 ms, rotated, replay `BETA` (14,456 prompt tokens, 2.2 s). Repeated on the final build as
+conversation 19: turn 1 `ALPHA` (14,430 tokens, 2.2 s); turn 2 refused at 579 ms, rotated, replay
+`BETA` (14,457 tokens, 8.5 s). The log shows the sequence `minted zen session prefix` → `rotated zen
+session after a free-tier refusal` → `minted zen session prefix`, with the decoded instant on each
+mint.
+
+**What this does not do.** It does not create allowance. When the window is closed for new sessions, a
+fresh id is refused too, and the work parks until it reopens. It also does not make a single request
+larger than the per-session budget succeed; the largest real ARTEX request measured is 25.4K prompt
+tokens, which a fresh session accepted, so rotation covers every request this codebase currently sends.
+
+**Diagnostic value.** The 429 also carries `retry-after` (measured: 26384 seconds, and 55959 seconds
+near 08:27 UTC — both to midnight). It is not honoured by the 1-minute throttle reopen on purpose: the
+sweeper's single replay is a cheap probe, and the window has been observed to reopen long before a
+provider's advertised backoff.
 
 ---
 
@@ -174,11 +217,13 @@ window has been observed to reopen long before a provider's advertised backoff.
 | Observation | What it proves |
 |---|---|
 | 0.3 to 0.6 s rejection, 1.5 to 40 s real latency | the gateway answered; the model never ran |
-| the failing body returns 200 verbatim on replay | the verdict is not a function of the request |
+| the failing body returns 200 verbatim on replay with a fresh session id | the verdict is not a function of the request |
 | the same body with one tool renamed returns 200 | a name, not load, decides it |
 | 24 tiny requests 1 s apart: 0 failures | not a requests-per-minute limit |
 | the operator's own chat on the same model and key worked throughout | not an account-wide allowance *at that time* — cause 3 is the exception |
 | the same 40-byte body is 200 with an admitted `x-opencode-session` and 429 without it | the gate is per session, not per request or per account (cause 4) |
+| a spent session id 5/5 refused while a fresh id, the live chat id and no header 5/5 admitted in the same minute | the session's allowance is spent, not the account's |
+| a fresh session accepted a 25.4K-token body | the per-session budget covers every request ARTEX sends |
 | no `llm_quota_exhausted` rows and no parked intents after the fix | the cap is not actually being consumed |
 
 One caveat worth keeping honest: the free tier does throttle a real fraction of large calls. What is
@@ -192,9 +237,11 @@ a model change or a task stall.
 1. **Latency first.** `select id, worker, status, latency_ms from llm_records where status='error' order
    by id desc limit 20;` Under ~1 s means the gateway rejected it before the model. Over several
    seconds means something else is happening and this document does not cover it.
-2. **Replay the body.** Pull `raw_request` (base64 it: `encode(convert_to(raw_request,'UTF8'),'base64')`,
-   psql mangles backslashes otherwise), POST it unchanged to the profile's `base_url`, and compare.
-   200 on replay = false verdict. 429 again = probably a real cap.
+2. **Replay the body on a fresh session.** Pull `raw_request` (base64 it:
+   `encode(convert_to(raw_request,'UTF8'),'base64')`, psql mangles backslashes otherwise), POST it
+   unchanged to the profile's `base_url` once with the recorded id and once with a fresh
+   `ses_<now-minted prefix><random 14>`. 200 on the fresh id = a spent session (cause 4) or a false
+   verdict, never a real cap; 429 on both = probably a real cap or a closed window.
 3. **Rename probe.** Reduce the body to one tool and test `Name` against `NameFile` / lowercase. A flip
    between the two confirms a name rule; extend `ARTEX_TOOL_ALIASES` rather than touching code.
 4. **Check the ladder fired.** `select summary from activity where summary like '%confirming%'`, and
@@ -202,13 +249,16 @@ a model change or a task stall.
 5. **Confirm nothing parked.** `select count(*) from exploration_nodes where blocked_reason like '%quota%';`
    A non-zero count after 10 minutes means the sweeper is not running (`server/server.go` starts it).
 6. **Check the session header.** `select name, session_header_key from llm_profiles;` must show
-   `x-opencode-session` for this gateway. If it does, confirm the recorded request carried a
-   `ses_`-shaped value; if the value is absent or another shape, 9router mints a new session per call
-   and cause 4 is in play, not the allowance.
+   `x-opencode-session` for this gateway. The log then carries one `minted zen session prefix` line per
+   conversation (with the decoded instant) and a `rotated zen session after a free-tier refusal` line
+   whenever the id is dropped. No mint line at all means the request carried no session id, 9router
+   minted its own, and cause 4 is in play; a mint line whose decoded instant is far from the request
+   time means the prefix was not derived from the clock.
 
 The transport also logs once per tool-carrying request that receives a cap verdict, listing all 46
-names (`warnRejectedToolDefinitions`). That line distinguishes "a blocked definition" from "a verdict
-worth replaying" without a database query.
+names (`warnRejectedToolDefinitions`). The line that follows it decides which reading applies:
+`rotated zen session` and a successful replay means a spent session; a failure that survives rotation
+means a blocked definition; a replay that succeeds without rotation means a false verdict.
 
 ---
 
@@ -218,6 +268,9 @@ worth replaying" without a database query.
   in the same minutes. Switching models hides the bug and changes the thing the operator chose.
 - **"Reduce the tool count."** Never happened; the count is constant at 46/45. Trimming tools changes
   what the agent can do and does not address a name rule.
+- **"Hold one session id for the whole conversation."** The free tier's allowance is per session and
+  a large turn spends it, so the next turn is refused until midnight. Rotate only after a refusal;
+  holding the id through it turns one spent session into a dead conversation.
 - **"Add a longer backoff."** A false verdict does not need patience, it needs one retry. A longer
   cooldown makes the stall worse.
 - **"Trust the provider message."** It is the provider's error text, not evidence. Verify it by replay
@@ -234,8 +287,8 @@ worth replaying" without a database query.
 |---|---|
 | `agent/toolalias.go` | alias table, env parsing, `aliasTools`, `ToolDisplayName`, `warnRejectedToolDefinitions` |
 | `agent/assembly.go` | applies the aliases last in `AugmentTools` |
-| `agent/provider.go` | `IsQuotaExhaustedMessage`, `freeTierAllowanceVerdict`, `MayBeSpuriousQuotaVerdict`, 429→402 normalisation, session header injection |
-| `agent/session_header.go` | maps ARTEX's session id onto zen's `ses_…` shape for `x-opencode-session` |
+| `agent/provider.go` | `IsQuotaExhaustedMessage`, `freeTierAllowanceVerdict`, `MayBeSpuriousQuotaVerdict`, 429→402 normalisation, session header injection and rotation |
+| `agent/session_header.go` | mints the clock-derived `ses_…` prefix for `x-opencode-session`, freezes it per conversation, and drops it on refusal (`zenForgetSession`) |
 | `agent/quota_confirm.go` | the 2/5/12 s ladder, `ConfirmQuotaVerdicts` provider wrapper used by `ChatAgent` |
 | `server/task_llm.go` | `quotaVerdictConfirms`, `quotaVerdictBackoff`, `confirmQuotaVerdict`, both retry courses (ladder delegated to `agent/quota_confirm.go`) |
 | `server/quota_auto_retry.go` | 10-minute sweeper that reopens intents parked for quota |

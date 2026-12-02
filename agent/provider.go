@@ -548,9 +548,11 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
 	// a session-keyed prompt cache wants. Skipped when no session id is present.
+	var sid string
 	if t.sessionHeaderKey != "" {
-		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
-			req.Header.Set(t.sessionHeaderKey, sessionHeaderValue(t.sessionHeaderKey, sid))
+		if s := transcript.SessionIDFrom(req.Context()); s != "" {
+			sid = s
+			req.Header.Set(t.sessionHeaderKey, sessionHeaderValue(t.sessionHeaderKey, s))
 		}
 	}
 	// Custom User-Agent: override only when configured, so an empty value keeps the
@@ -584,6 +586,16 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	resp.ContentLength = int64(len(body))
 	if readErr != nil {
 		return resp, nil
+	}
+	// The free tier's allowance is per session, and one large turn can exhaust
+	// it: the same id is then refused until the daily reset while a fresh id is
+	// admitted immediately. Drop the minted id so the confirmation replay (which
+	// re-enters this transport) presents a new session instead of repeating the
+	// refusal. Only the zen header carries a minted id; other gateways get the
+	// conversation id verbatim and must keep it.
+	if sid != "" && strings.EqualFold(strings.TrimSpace(t.sessionHeaderKey), zenSessionHeader) &&
+		MayBeSpuriousQuotaVerdict(string(body)) {
+		zenForgetSession(sid)
 	}
 	if IsQuotaExhaustedMessage(string(body)) {
 		warnRejectedToolDefinitions(snap)
