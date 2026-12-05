@@ -261,7 +261,13 @@ func pruneMiddle(s string, limit int) string {
 	}
 	dropped := len(r) - head - tail
 	notice := fmt.Sprintf("\n\n[... older tool output: %d of %d characters pruned to save context. Re-run the command or read its spilled file if the detail is still needed.]\n\n", dropped, len(r))
-	return prefix + string(r[:head]) + notice + string(r[len(r)-tail:]) + suffix
+	out := prefix + string(r[:head]) + notice + string(r[len(r)-tail:]) + suffix
+	if len(out) >= len(s) {
+		// A result only just over the limit can be shorter than the notice
+		// itself; pruning it would grow the request, so leave it untouched.
+		return s
+	}
+	return out
 }
 
 const (

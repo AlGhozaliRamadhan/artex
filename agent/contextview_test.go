@@ -251,3 +251,21 @@ func TestBoundedContextUnsetKeepsEnabled(t *testing.T) {
 		t.Fatal("bounded context must be on when the env is unset")
 	}
 }
+
+// TestPruneMiddleNeverGrows guards the projection's contract: trimming a result
+// must never make the request larger. A result only just over the limit is
+// shorter than the prune notice, so the guard has to leave it alone.
+func TestPruneMiddleNeverGrows(t *testing.T) {
+	for _, limit := range []int{boundedPlaceholder, boundedOldDefault, boundedResultDefault} {
+		for size := 1; size <= 3000; size++ {
+			in := strings.Repeat("x", size)
+			out := pruneMiddle(in, limit)
+			if len(out) > len(in) {
+				t.Fatalf("limit=%d size=%d: pruneMiddle grew the text to %d bytes", limit, size, len(out))
+			}
+			if len(out) > limit+200 {
+				t.Fatalf("limit=%d size=%d: pruneMiddle produced %d bytes, far over the limit", limit, size, len(out))
+			}
+		}
+	}
+}

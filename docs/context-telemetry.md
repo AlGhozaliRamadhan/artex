@@ -184,3 +184,27 @@ The planner lane is unchanged: `graph_overview` is its situation, so it keeps th
 
 `agent/tooloutput.go` lowers `agentcore.Options.MaxToolOutputChars` from norma's 30,000-character default to `ARTEX_TOOL_OUTPUT_CHARS` (default 8,000) on all four lanes. `ToolOutputDir` was already set, so the overflow still spills to a file and the result keeps the pointer; the cap only shrinks what is re-sent. `ARTEX_TOOL_OUTPUT_CHARS=0` restores norma's default. Measured basis: in the representative worker fixture `tool_result` content alone was 46.4% of input tokens, and one 30,000-character result is ~7.5K tokens that every later turn re-sends.
 
+
+### Measured on recorded production traffic
+
+The fixture numbers above are worst-case renders. To measure what the shipping code does to real conversations, `agent/contextview_replay_test.go` replays recorded request bodies from `llm_records` through both stages, in shipping order: the 8,000-character tool head (applied to the unframed body with `tool.Capture`, as norma's boundary cap does) and then `boundedContext.View`. It never contacts a provider.
+
+Source: every `request_body` recorded on this host between 2026-11-29 and 2026-12-02 (332 rows, the last runs on the pre-change image), deduplicated on the message list to 184 unique bodies. Token estimates use **3.53 bytes/token**, measured as `(system + tools + messages bytes) / input_tokens` on `llm_context` rows from the same database.
+
+| Lane | Unique requests | Changed | Tool-result text, old -> new (avg) | Cut | Whole-prompt saving, token-weighted |
+|---|---|---|---|---|---|
+| `worker` | 98 | 62 | 15,185 -> 7,283 B | 52.0% | **7.3%** (per-row p50 4%, p90 16%) |
+| `planner` | 18 | 6 | 3,546 -> 3,052 B | 13.9% | 0.7% |
+| `8` / `goals` | 12 | 0 | 460 / 206 B | 0% | 0% |
+
+- The cut is concentrated where the cost was: on the 27 worker requests carrying more than 20 KB of tool text the reduction is **59%**; the largest single request goes from 52,445 to 17,773 characters of tool text. The `8` and `goals` lanes are untouched because their results are already tiny, which is the intended behavior.
+- The projection's contract "never grow a request" was violated in one edge case: a result only just over a limit is shorter than the prune notice, so trimming it added bytes. `pruneMiddle` now returns the original when the pruned form would not be smaller, guarded by `TestPruneMiddleNeverGrows`. The replay found this; without it the total saving would have been 21 bytes lower, i.e. the mechanism was already far more right than wrong, but the invariant now holds exactly.
+- Caveats: the replay projects the *same* conversation, so it measures per-request prompt size, not the different trajectory a model takes with less context. The 3.53 B/token factor is a whole-context average; dense tool JSON can tokenize at ~3.0, so the token percentages are +/-10-15%. And no task has run on the new image yet (`llm_context` rows after the 2026-12-05 09:28 UTC deploy: 0), so this is the shipping code applied to old requests, not live usage.
+
+Reproduce it with:
+
+```powershell
+podman exec artex-postgres psql -U artex -d artex -At -F '|' -c "select id, coalesce(worker,''), coalesce(task_id,''), coalesce(input_tokens,0), coalesce(latency_ms,0), coalesce(status,''), replace(encode(convert_to(request_body,'UTF8'),'base64'), chr(10), '') from llm_records where request_body is not null order by id" > bodies.txt
+$env:ARTEX_REPLAY_FILE = (Resolve-Path bodies.txt)
+go test ./agent -run TestBoundedContextReplayRecordedTraffic -v
+```
