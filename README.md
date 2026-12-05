@@ -654,6 +654,18 @@ with the old-result caps raised to keep a stable prefix instead of a tight one. 
 trades prompt-cache prefix stability for a bounded request: if a provider's cache is doing real
 work on a lane, prefer trimming at insertion time.
 
+**Worker launch window**: the global exploration overview and the inline `task_brief` block are
+part of every worker's launch message, so they are re-sent on every turn of that run. A saturated
+late-task graph used to put ~83 KB of them into every worker. The planner still gets the whole
+overview; the worker gets a window with the real total beside every cut list: overview goals 8,
+open/running intents 10 each, recent done 6, facts 8, findings 5, cold digests 5 (the rest stay
+listed by id), hints 12, task credentials 10, hypotheses and capabilities 8 each, gate constants
+8; inline brief goals 6, intents 10 (running first), leases 8, hypotheses and capabilities 4 each.
+The intent's target-asset block drops graph bookkeeping (`task_ids`, `last_seen`, source
+attribution, `extra`) and caps at 16 records, naming the remaining ids for one `list_assets`
+call. Nothing is unreachable: the full coordination snapshot is one `task_brief` call, and
+execution detail is in the trace tools.
+
 **Tool output head (8,000 chars by default)**: norma's default per-result head is 30,000 chars
 (~7.5K tokens) and every later turn re-sends it. With `ToolOutputDir` set the overflow is written to
 the session's spill file and the model receives the head plus a pointer, so nothing is lost.

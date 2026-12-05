@@ -159,6 +159,27 @@ The recommendation above is implemented in `agent/contextview.go` as a host-owne
 - **Untrusted framing survives**: norma's untrusted-output frame is split off before the cut and re-attached whole, because the system note promises a frame ends only at the matching `END` marker. Truncating inside the frame would make later tool results read as one long untrusted block. The shape is asserted by `TestBoundedContextViewPreservesUntrustedFrame`.
 - **Cache trade-off**: trimming by recency means a result that was verbatim on turn *N* is trimmed on turn *N+1*, so the cacheable prefix diverges earlier than the built-in compaction would. That is the intended trade on a metered free tier (bounded bytes beat cache reads); if a lane shows real `cache_read` value, set `ARTEX_BOUNDED_KEEP_RESULTS=0` and raise the old-result caps so every result is trimmed identically on every turn, or disable the view for that lane.
 
+### Worker launch window
+
+The global overview and the inline `task_brief` block are appended to every worker launch message, so they are re-sent on every turn of the run. On a saturated late-task graph the fixture (20 goals, 30 open + 20 running intents, 20 facts, 20 hypotheses per state, 20 capabilities per state, 20 hints/credentials, 15 cold digests) produced **83.5 KB** of launch context — 38.8 KB overview + 44.6 KB brief — before the first action, and every turn paid it again. `workerOverviewView` (`agent/worker.go`) and `inlineBrief` (`agent/task_brief.go`) window those two blocks on the worker lane only:
+
+| Block | Window (newest/priority first) | Total still reported by |
+|---|---|---|
+| overview goals | 8 | `goals_total` |
+| overview open / running intents | 10 / 10 | `frontier_open` / `running_intents_total` |
+| overview recent done | 6 | `done_intents_total` |
+| overview facts / findings | 8 / 5 | `facts` / `findings_total` |
+| overview cold digests | 5 bodies | dropped ids append to `cold_digests_more` |
+| overview hints / task credentials | 12 / 10 | `hints_total` / `task_credentials_total` |
+| overview hypotheses (open/closed) / capabilities | 8 / 8 each | `open_hypotheses_total`, `closed_hypotheses_total` / `capabilities_*_total` |
+| overview gate constants | 8 | `gate_constants_total` |
+| brief goals / intents | 6 / 10 (running first) | `*_total` |
+| brief leases / hypotheses / capabilities | 8 / 4 / 4 | `*_total` |
+
+The intent's target-asset block (`workerIntentAssetRecords`, `agent/data_envelope.go`) drops graph bookkeeping the worker cannot act on (`task_ids`, `last_seen`, `task_source*`, `extra`) and caps at 16 records; the rest are named by id with a `list_assets(ids=[...])` note. Nothing becomes unreachable: `task_brief` still returns the full coordination snapshot on demand, and execution detail stays in the trace tools. The same fixture now renders **19.3 KB + 6.8 KB = 26.1 KB** (69% smaller).
+
+The planner lane is unchanged: `graph_overview` is its situation, so it keeps the full map.
+
 ### Tool output head
 
 `agent/tooloutput.go` lowers `agentcore.Options.MaxToolOutputChars` from norma's 30,000-character default to `ARTEX_TOOL_OUTPUT_CHARS` (default 8,000) on all four lanes. `ToolOutputDir` was already set, so the overflow still spills to a file and the result keeps the pointer; the cap only shrinks what is re-sent. `ARTEX_TOOL_OUTPUT_CHARS=0` restores norma's default. Measured basis: in the representative worker fixture `tool_result` content alone was 46.4% of input tokens, and one 30,000-character result is ~7.5K tokens that every later turn re-sends.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -153,6 +154,7 @@ func (t *ToolSet) taskBriefData(ctx context.Context) TaskBrief {
 }
 
 func renderWorkerTaskBrief(brief TaskBrief, env dataEnvelope) string {
+	brief, totals := inlineBrief(brief)
 	// Keep operator goals and guard lease statuses structured; wrap agent/target
 	// summaries inside env so derived content never leaves the data envelope.
 	headerData := map[string]any{
@@ -167,6 +169,15 @@ func renderWorkerTaskBrief(brief TaskBrief, env dataEnvelope) string {
 		"last_facts":               brief.LastFacts,
 		"last_findings":            brief.LastFindings,
 	}
+	// The count beside a cut list is one integer; it is safe in either block.
+	for key, n := range totals {
+		switch key {
+		case "active_goals", "lease_status":
+			headerData[key+"_total"] = n
+		default:
+			derivedData[key+"_total"] = n
+		}
+	}
 	hb, err1 := json.Marshal(headerData)
 	dbBytes, err2 := json.Marshal(derivedData)
 	if err1 != nil || err2 != nil {
@@ -175,6 +186,65 @@ func renderWorkerTaskBrief(brief TaskBrief, env dataEnvelope) string {
 	return "\n\n[task_brief (live coordination summary — avoid reading peer traces unless debugging)]:\n" +
 		string(hb) + "\n" +
 		env.wrap("task_brief", string(dbBytes))
+}
+
+// Inline caps for the launch block. taskBriefData returns the full snapshot for
+// the task_brief tool call; the block appended to the launch message is re-sent
+// on every turn, so it keeps a window and names the total behind the cut. The
+// lists are ordered so the entries a worker acts on survive first: running
+// intents before paused before open, everything else in its existing
+// newest-first order.
+const (
+	taskBriefGoalsCap        = 6
+	taskBriefIntentsCap      = 10
+	taskBriefLeasesCap       = 8
+	taskBriefHypothesesCap   = 4
+	taskBriefCapabilitiesCap = 4
+)
+
+func inlineBrief(brief TaskBrief) (TaskBrief, map[string]int) {
+	totals := map[string]int{}
+	capList := func(field string, s []map[string]any, limit int) []map[string]any {
+		if len(s) <= limit {
+			return s
+		}
+		totals[field] = len(s)
+		return s[:limit]
+	}
+	brief.ActiveGoals = capList("active_goals", brief.ActiveGoals, taskBriefGoalsCap)
+	brief.OpenAndRunningIntents = capList("open_and_running_intents", orderBriefIntents(brief.OpenAndRunningIntents), taskBriefIntentsCap)
+	brief.OpenHypotheses = capList("open_hypotheses", brief.OpenHypotheses, taskBriefHypothesesCap)
+	brief.CapabilitiesHeld = capList("capabilities_held", brief.CapabilitiesHeld, taskBriefCapabilitiesCap)
+	brief.CapabilitiesRequired = capList("capabilities_required", brief.CapabilitiesRequired, taskBriefCapabilitiesCap)
+	if len(brief.LeaseStatus) > taskBriefLeasesCap {
+		totals["lease_status"] = len(brief.LeaseStatus)
+		brief.LeaseStatus = brief.LeaseStatus[:taskBriefLeasesCap]
+	}
+	return brief, totals
+}
+
+// orderBriefIntents returns a copy sorted by what a worker needs to see first:
+// work that is currently running, then paused work, then queued work. The sort
+// is stable, so the newest-first order is preserved inside each state.
+func orderBriefIntents(in []map[string]any) []map[string]any {
+	if len(in) < 2 {
+		return in
+	}
+	out := append([]map[string]any(nil), in...)
+	rank := func(m map[string]any) int {
+		switch m["state"] {
+		case "running":
+			return 0
+		case "paused":
+			return 1
+		case "open":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return rank(out[i]) < rank(out[j]) })
+	return out
 }
 
 func (t *ToolSet) taskBriefTool() actool.CoreTool {

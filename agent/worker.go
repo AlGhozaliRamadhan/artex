@@ -493,6 +493,75 @@ func renderIntentTask(intent *db.Node) string {
 // so it avoids redundant work and doesn't re-derive what others already found.
 // The derived fields go inside env's frame (#124, F3); env is built once per
 // launch message.
+// Worker overview window. The global overview is injected into every worker
+// launch and re-sent on every turn of the run, so on a late, saturated task the
+// full map spends tens of KB per turn on state the worker cannot act on. The
+// planner keeps the whole map (the overview IS its situation); a worker gets a
+// window on each list, newest first, with the real total beside it when a list
+// was cut (frontier_open, done_intents_total, facts and findings_total already
+// carry theirs). The complete coordination snapshot stays one task_brief call
+// away, and execution-level detail is always reachable through the trace tools.
+const (
+	workerOverviewGoalsCap        = 8
+	workerOverviewOpenCap         = 10
+	workerOverviewRunningCap      = 10
+	workerOverviewDoneCap         = 6
+	workerOverviewFactsCap        = 8
+	workerOverviewFindingsCap     = 5
+	workerOverviewDigestsCap      = 5
+	workerOverviewHintsCap        = 12
+	workerOverviewCredentialsCap  = 10
+	workerOverviewHypothesesCap   = 8
+	workerOverviewCapabilitiesCap = 8
+	workerOverviewGateConstCap    = 8
+)
+
+// workerOverviewView truncates the worker's overview lists in place. Every list
+// stays in the same order (newest/highest priority first); the entries past the
+// window are represented by a count, except cold_digests, whose dropped ids are
+// appended to cold_digests_more so they remain addressable.
+func workerOverviewView(data map[string]any) {
+	trim := func(key, totalKey string, cap int) {
+		s, ok := data[key].([]map[string]any)
+		if !ok || len(s) <= cap {
+			return
+		}
+		data[key] = s[:cap]
+		if totalKey != "" {
+			data[totalKey] = len(s)
+		}
+	}
+	trim("goals", "goals_total", workerOverviewGoalsCap)
+	// frontier_open already reports the real open-intent total.
+	trim("open_intents", "", workerOverviewOpenCap)
+	trim("running_intents", "running_intents_total", workerOverviewRunningCap)
+	// done_intents_total already reports the real finished-intent total.
+	trim("recent_done_intents", "", workerOverviewDoneCap)
+	// facts and findings_total already report the real totals.
+	trim("recent_facts", "", workerOverviewFactsCap)
+	trim("finding_list", "", workerOverviewFindingsCap)
+	trim("hints", "hints_total", workerOverviewHintsCap)
+	trim("task_credentials", "task_credentials_total", workerOverviewCredentialsCap)
+	trim("open_hypotheses", "open_hypotheses_total", workerOverviewHypothesesCap)
+	trim("closed_hypotheses", "closed_hypotheses_total", workerOverviewHypothesesCap)
+	trim("capabilities_held", "capabilities_held_total", workerOverviewCapabilitiesCap)
+	trim("capabilities_required", "capabilities_required_total", workerOverviewCapabilitiesCap)
+	trim("capabilities_closed", "capabilities_closed_total", workerOverviewCapabilitiesCap)
+	trim("gate_constants", "gate_constants_total", workerOverviewGateConstCap)
+	// Digests carry a body each (up to 800 chars), the single largest block. The
+	// ids of the bodies dropped by the window join the ids already listed as more.
+	if s, ok := data["cold_digests"].([]map[string]any); ok && len(s) > workerOverviewDigestsCap {
+		more, _ := data["cold_digests_more"].([]int64)
+		for _, d := range s[workerOverviewDigestsCap:] {
+			if id, ok := d["id"].(int64); ok {
+				more = append(more, id)
+			}
+		}
+		data["cold_digests"] = s[:workerOverviewDigestsCap]
+		data["cold_digests_more"] = more
+	}
+}
+
 func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	// coverage is a signal for the planner to judge "which class is under-tested /
 	// whether to widen the scope" — it conflicts with the worker's boundary of "do
@@ -500,6 +569,10 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	// worker view. data is a fresh map dedicated to this worker, so deleting the key
 	// doesn't affect the planner.
 	delete(data, "coverage")
+	// The overview is the launch user message, so it is re-sent on every turn of
+	// this run. On a late, saturated task the full planner view is tens of KB per
+	// turn of global state a worker cannot act on; keep a window on each list.
+	workerOverviewView(data)
 	sections := renderOverviewSections(data, env)
 	if sections == "" {
 		return "" // fall back silently: the worker just won't have the global context
