@@ -208,3 +208,15 @@ podman exec artex-postgres psql -U artex -d artex -At -F '|' -c "select id, coal
 $env:ARTEX_REPLAY_FILE = (Resolve-Path bodies.txt)
 go test ./agent -run TestBoundedContextReplayRecordedTraffic -v
 ```
+
+### Live wire-level proof (task 11, 2026-12-05)
+
+A synthetic task forced the worst case: six separate Bash calls each returning exactly 30,000 bytes (`yes X | head -c 30000`), then `record_fact`. `llm_records.raw_request` stores the body as sent, so these are the bytes the model received, not a projection.
+
+- **Head cap**: every Bash result on the wire is **7,846 characters**, ending in `<persisted-output>[Output too large: full 30000 bytes / 15001 lines. Full output saved to /app/data/spill/tasks/11/output-…]</persisted-output>`. Six spill files exist, each `stat -c %s` = exactly **30,000**.
+- **View**: from the fourth result onward the oldest one is rewritten to **631 characters** (600-char head+tail inside the untrusted frame) carrying `[... older tool output: 7366 of 7692 characters pruned to save context ...]`. The newest three results are untouched.
+- **Size**: the turn-8 wire body is **112,692 bytes**. The same conversation with norma's 30,000 default and no view is **356,422 bytes** — a **68.4%** cut on the whole request, tool text 18,383 vs 180,167 characters. Across the seven worker requests the tool text is 139,859 vs 810,167 characters (**82.7%**).
+- **Old path is real**: a boundary check confirmed `tool.Capture` at `MaxOutputChars=30000` returns a 30,000-byte output unchanged (30,000 chars, no spill pointer), so the pre-change build did send every line.
+- **Quality**: the worker still met its goal. Fact 108 records all six exact counts (30,000 each) and names the spill files; goal node 106 is `met`.
+
+This is a constructed worst case, deliberately saturated. The average-traffic effect is the replay table above; this run proves the mechanism acts on a real provider-bound request.
