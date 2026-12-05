@@ -40,6 +40,8 @@ type configSnapshot struct {
 	Proxy             string   `json:"proxy"`
 	NoiseProfile      string   `json:"noise_profile"`
 	UntrustedBoundary bool     `json:"untrusted_boundary"`
+	BoundedContext    bool     `json:"bounded_context"`
+	ToolOutputChars   int      `json:"tool_output_chars"`
 	TrustedProxies    []string `json:"trusted_proxies"`
 }
 
@@ -172,6 +174,8 @@ func run() int {
 		Proxy:             *proxy,
 		NoiseProfile:      egress.ProfileFromEnv().Name,
 		UntrustedBoundary: agent.UntrustedBoundaryEnabled(),
+		BoundedContext:    agent.BoundedContextEnabled(),
+		ToolOutputChars:   agent.ToolOutputChars(),
 		TrustedProxies:    trustedAddrs,
 	})
 

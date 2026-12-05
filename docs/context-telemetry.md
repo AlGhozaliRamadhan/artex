@@ -146,3 +146,20 @@ ORDER BY input_tokens DESC;
 - **Unchanged**: When `ARTEX_CACHE_PREFIX` is unset/false, worker segments and `DynamicBoundary` are byte-identical to the legacy layout. `planner`, `mainagent`, `chat`, and `goals` are completely unchanged regardless of the flag.
 - **Custom prompts caveat**: The split covers only the built-in suffix starting at `workerArtifactSpec(runDir)`. If an operator customizes the `worker` prompt in the database to include `{{.Now}}` (1-second resolution), that timestamp remains inside `System[0]` and will keep the static prefix volatile across spawns.
 - **Measuring live impact**: Enable both `ARTEX_CONTEXT_TELEMETRY=1` and `ARTEX_CACHE_PREFIX=1` on real tasks and compare `system_static` / `system_dynamic` shares and `cache_read_ratio` via `GET /api/llm/context/summary`.
+
+---
+
+## Phase B: Bounded Context (`ARTEX_BOUNDED_CONTEXT`)
+
+The recommendation above is implemented in `agent/contextview.go` as a host-owned `harness.Compactor` that also satisfies `harness.ContextView`, installed on **worker, planner, main agent and chat** by `applyContextManager`. It is **on by default**; `ARTEX_BOUNDED_CONTEXT=0` (also `false` / `off` / `no`, case- and space-insensitive) leaves norma's built-in compaction alone. An explicitly enabled noa compactor still wins: `applyContextManager` never replaces a `Compactor` that is already set.
+
+- **What it does**: per request, the newest `ARTEX_BOUNDED_KEEP_RESULTS` (default 3) tool results stay verbatim up to `ARTEX_BOUNDED_RESULT_CHARS` (12,000); older results keep `ARTEX_BOUNDED_OLD_CHARS` (600) of head + tail while `ARTEX_BOUNDED_OLD_TOTAL_CHARS` (12,000) of budget remains, then collapse to a ~160-char notice naming the amount pruned. Tool results the model needs in full stay reachable through the transcript, the spill file named in the result, or a re-run.
+- **Why a view and not only a summary**: the built-in compactor spends a model call (a whole gateway session on a free tier) to summarize, and on a tool-heavy run it fires only near the 200K window. The projection costs nothing and is recomputed per turn. The built-in compactor is not removed: `applyContextManager` builds it from the lane's `Compaction` config and the view delegates `Pre`, `Reactive` and `IsOverflow` to it, so it stays the fallback for the pathological case where non-tool content still reaches the window (and the provider-overflow path is unchanged).
+- **Durable history is never mutated**: `View` calls `llm.MessagesForAPI` and copies each message's content slice before trimming, so resume, the UI transcript and breakpoint markers keep the original text. `tool_use` / `tool_result` pairing and the `tool_use_id` of every trimmed block are preserved.
+- **Untrusted framing survives**: norma's untrusted-output frame is split off before the cut and re-attached whole, because the system note promises a frame ends only at the matching `END` marker. Truncating inside the frame would make later tool results read as one long untrusted block. The shape is asserted by `TestBoundedContextViewPreservesUntrustedFrame`.
+- **Cache trade-off**: trimming by recency means a result that was verbatim on turn *N* is trimmed on turn *N+1*, so the cacheable prefix diverges earlier than the built-in compaction would. That is the intended trade on a metered free tier (bounded bytes beat cache reads); if a lane shows real `cache_read` value, set `ARTEX_BOUNDED_KEEP_RESULTS=0` and raise the old-result caps so every result is trimmed identically on every turn, or disable the view for that lane.
+
+### Tool output head
+
+`agent/tooloutput.go` lowers `agentcore.Options.MaxToolOutputChars` from norma's 30,000-character default to `ARTEX_TOOL_OUTPUT_CHARS` (default 8,000) on all four lanes. `ToolOutputDir` was already set, so the overflow still spills to a file and the result keeps the pointer; the cap only shrinks what is re-sent. `ARTEX_TOOL_OUTPUT_CHARS=0` restores norma's default. Measured basis: in the representative worker fixture `tool_result` content alone was 46.4% of input tokens, and one 30,000-character result is ~7.5K tokens that every later turn re-sends.
+

@@ -35,6 +35,13 @@ func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[st
 	return m
 }
 
+// coldDigestBodyCap bounds a digest body in the overview. A digest body is a
+// compactor summary (up to ~1500 output tokens); fifteen of them inline on every
+// planner round and every worker launch is a large fixed cost. The node stays
+// reachable in full through node_detail(id), so the overview only needs enough
+// text to recognize the digest.
+const coldDigestBodyCap = 800
+
 // coldDigestsRecent returns a store's active digests as flat bodies for
 // graph_overview, ordered by the recency of their freshest member (max member id ≈
 // latest cooled node — a digest near the live frontier is likelier relevant), and
@@ -63,9 +70,19 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 		if len(ms) > 0 {
 			fresh = ms[len(ms)-1]
 		}
+		body := p.Body
+		truncated := false
+		if len(body) > coldDigestBodyCap {
+			body = cutRunes(body, coldDigestBodyCap) + "... (digest body truncated; node_detail(id) returns the full text)"
+			truncated = true
+		}
+		entry := map[string]any{"id": d.ID, "body": body, "member_count": len(ms)}
+		if truncated {
+			entry["body_truncated"] = true
+		}
 		items = append(items, dg{
 			id:        d.ID,
-			entry:     map[string]any{"id": d.ID, "body": p.Body, "member_count": len(ms)},
+			entry:     entry,
 			freshness: fresh,
 		})
 	}

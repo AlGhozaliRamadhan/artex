@@ -233,8 +233,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		Todos:                 actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir, or to the
 		// session's spill directory (spill.go).
-		// the truncation cap uses the SDK default (30000 chars of tool.Capture).
-		ToolOutputDir: SessionToolOutputDir(c.workDir, sessionID, sessionWorkDir),
+		// the head budget is below the SDK default (30000 chars); see tooloutput.go.
+		ToolOutputDir:      SessionToolOutputDir(c.workDir, sessionID, sessionWorkDir),
+		MaxToolOutputChars: toolOutputChars(),
 		// hitting the budget (steps) → the SDK runs wrap-up: output a one-line summary. The prompt and
 		// wrap-up rounds are editable in the backend per agent key
 		// (each custom agent gets its own copy; empty/0 uses the generic default: 10 rounds).
@@ -258,6 +259,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	}
 	// experimental feature: when enabled, noa takes over context compression (archive centralized under <workDir>/noa/<SessionID>, persistent).
 	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	applyContextManager(&opts)
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close()

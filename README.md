@@ -282,6 +282,9 @@ worker remains confined to the intent it claimed.
 - **Untrusted-output boundary (on by default)**: tool results are framed between nonce-tagged
   markers so the model treats them as data, not instructions. Disable with
   `ARTEX_UNTRUSTED_BOUNDARY=0`.
+- **Bounded context (on by default)**: the newest tool results stay verbatim and older ones are
+  trimmed to a head + tail per request, so a long worker run no longer re-sends every scanner dump
+  on every turn. The durable transcript is untouched; disable with `ARTEX_BOUNDED_CONTEXT=0`.
 
 ### Assets and coverage
 
@@ -636,6 +639,25 @@ integrity checks, temporary disk requirements and recovery.
 agent are framed between nonce-tagged markers so the model treats them as data, not instructions.
 Unset or empty, the boundary is on; set `ARTEX_UNTRUSTED_BOUNDARY=0` (or `false` / `off` / `no`) to
 disable it. Cost: about 154 bytes per tool result plus one system note.
+
+**Bounded context (on by default)**: a session re-sends its whole transcript on every turn, and
+norma's built-in compaction only fires near the 200K-token window, so on a long run the transcript
+grows to the end of the run. The bounded context view leaves the newest
+`ARTEX_BOUNDED_KEEP_RESULTS` (3) tool results verbatim, trims each older result to
+`ARTEX_BOUNDED_OLD_CHARS` (600) of head + tail under a `ARTEX_BOUNDED_OLD_TOTAL_CHARS` (12,000)
+budget, and collapses the rest to a short notice. It is a per-request projection
+(`harness.ContextView`), so the durable transcript, resume and the UI are unchanged. Built-in
+compaction is kept as the fallback: the view delegates to it, so it still summarizes in the
+pathological case where the non-tool part of the transcript approaches the window. Set
+`ARTEX_BOUNDED_CONTEXT=0` (or `false` / `off` / `no`) to turn it off, or `ARTEX_BOUNDED_KEEP_RESULTS=0`
+with the old-result caps raised to keep a stable prefix instead of a tight one. The projection
+trades prompt-cache prefix stability for a bounded request: if a provider's cache is doing real
+work on a lane, prefer trimming at insertion time.
+
+**Tool output head (8,000 chars by default)**: norma's default per-result head is 30,000 chars
+(~7.5K tokens) and every later turn re-sends it. With `ToolOutputDir` set the overflow is written to
+the session's spill file and the model receives the head plus a pointer, so nothing is lost.
+`ARTEX_TOOL_OUTPUT_CHARS` changes the head; `ARTEX_TOOL_OUTPUT_CHARS=0` restores norma's default.
 
 **Noise profile (off by default)**: `ARTEX_NOISE_PROFILE` paces the requests ARTEX sends to targets
 (WebFetch, HTTP custom tools, the enrich probe). Unset or `off` keeps today's behaviour: no limit,
