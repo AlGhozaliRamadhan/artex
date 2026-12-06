@@ -94,10 +94,18 @@ Narrowed deliberately: `agent.MayBeSpuriousQuotaVerdict` matches only the allowa
 confirmation changed the behaviour of five existing tests that encode an immediate failover for
 insufficient quota, and it would have delayed the one verdict that is genuinely terminal.
 
-**Backstop:** if a cap verdict does trip the breaker, the intent parks instead of passing silently —
-`db.IntentBlockedLLMQuota` reopens after 10 minutes, and the free-tier allowance class parks under
-its own `db.IntentBlockedLLMThrottle` reason, which `server/quota_auto_retry.go` reopens after one.
-Both are gated on `completed_at` (database clock). That is a safety net, not the fix.
+**After the ladder:** a free-tier verdict that survives all three confirmations is not this intent's
+failure, so the worker keeps its claim and retries the **same** intent after the window instead of
+settling it blocked and claiming the next one (`server/quota_hold.go`). The claim heartbeat runs
+through the wait, the retry resumes the intent's transcript, and pause/kill/delete/shutdown/deadline
+all cancel the wait. Parking an intent and moving on dropped the line of work that was mid-flight
+(the XSS sweep) and walked every other intent into the same wall, one confirmation ladder each.
+
+**Backstop:** if a hold is interrupted, or the verdict is deterministic, the intent parks instead of
+passing silently — `db.IntentBlockedLLMQuota` reopens after 10 minutes, and the free-tier allowance
+class parks under its own `db.IntentBlockedLLMThrottle` reason, which `server/quota_auto_retry.go`
+reopens after one. Both are gated on `completed_at` (database clock). That is a safety net, not the
+fix.
 
 **Cause 3: the window really is closed.** Measured 2026-12-02 at 00:00 local, after every mechanism
 above was already in place: a 48 KB chat request was refused, the 2 s / 5 s / 12 s ladder ran to
@@ -109,7 +117,7 @@ One probe separates this from cause 2: post a trivial completion. A refusal on a
 no replay, tool rename, or payload trim will help — but it does not by itself mean the balance is
 empty, because the gate can also be refusing a *new session* (cause 4). Read cause 4 first: if the
 profile sends an admitted session and a trivial body is still refused, the window is closed and the
-work should be parked until it reopens.
+work stays on its current intent and waits for it to reopen (`server/quota_hold.go`).
 
 That is why the transcript wording does not name a cause: it reports that the profile returned a
 free-tier 429 on every retry, which is true whether the request was too large, the session was not
@@ -201,7 +209,8 @@ session after a free-tier refusal` → `minted zen session prefix`, with the dec
 mint.
 
 **What this does not do.** It does not create allowance. When the window is closed for new sessions, a
-fresh id is refused too, and the work parks until it reopens. It also does not make a single request
+fresh id is refused too, and the work stays on its current intent and waits for it to reopen
+(`server/quota_hold.go`). It also does not make a single request
 larger than the per-session budget succeed; the largest real ARTEX request measured is 25.4K prompt
 tokens, which a fresh session accepted, so rotation covers every request this codebase currently sends.
 
@@ -247,7 +256,9 @@ a model change or a task stall.
 4. **Check the ladder fired.** `select summary from activity where summary like '%confirming%'`, and
    the server log line `reported quota exhausted, confirming on the same provider after 2s (n/3)`.
 5. **Confirm nothing parked.** `select count(*) from exploration_nodes where blocked_reason like '%quota%';`
-   A non-zero count after 10 minutes means the sweeper is not running (`server/server.go` starts it).
+   The free-tier class is normally held on its claimed intent, not parked, so a row here means the hold
+   was interrupted (pause/kill/deadline) or the verdict was deterministic. A non-zero count after 10
+   minutes then means the sweeper is not running (`server/server.go` starts it).
 6. **Check the session header.** `select name, session_header_key from llm_profiles;` must show
    `x-opencode-session` for this gateway. The log then carries one `minted zen session prefix` line per
    conversation (with the decoded instant) and a `rotated zen session after a free-tier refusal` line
@@ -271,8 +282,10 @@ means a blocked definition; a replay that succeeds without rotation means a fals
 - **"Hold one session id for the whole conversation."** The free tier's allowance is per session and
   a large turn spends it, so the next turn is refused until midnight. Rotate only after a refusal;
   holding the id through it turns one spent session into a dead conversation.
-- **"Add a longer backoff."** A false verdict does not need patience, it needs one retry. A longer
-  cooldown makes the stall worse.
+- **"Add a longer backoff."** A false verdict does not need patience, it needs one retry. The hold's
+  1m/2m/4m/8m/15m cadence is not a substitute for that replay: it starts only after the 2/5/12 s
+  ladder has failed on a rotated session, and it waits on the same claimed intent instead of parking
+  it and advancing the frontier.
 - **"Trust the provider message."** It is the provider's error text, not evidence. Verify it by replay
   before it changes state.
 - **Adding a fourth confirmation.** The ladder is sized on asymmetric cost: a false verdict costs a
@@ -291,7 +304,8 @@ means a blocked definition; a replay that succeeds without rotation means a fals
 | `agent/session_header.go` | mints the clock-derived `ses_…` prefix for `x-opencode-session`, freezes it per conversation, and drops it on refusal (`zenForgetSession`) |
 | `agent/quota_confirm.go` | the 2/5/12 s ladder, `ConfirmQuotaVerdicts` provider wrapper used by `ChatAgent` |
 | `server/task_llm.go` | `quotaVerdictConfirms`, `quotaVerdictBackoff`, `confirmQuotaVerdict`, both retry courses (ladder delegated to `agent/quota_confirm.go`) |
+| `server/quota_hold.go` | holds the claim and retries the same intent after a confirmed free-tier verdict |
 | `server/quota_auto_retry.go` | 10-minute sweeper that reopens intents parked for quota |
 | `db/task_context.go` | `ReopenIntentsBlockedBefore`, the cooldown enforced by the row itself |
-| `server/engine.go` | does not retry a deterministic quota refusal; tags the block reason |
+| `server/engine.go` | holds the free-tier class in place; does not retry a deterministic quota refusal; tags the block reason |
 | `agent/toolalias_test.go`, `server/quota_verdict_test.go`, `agent/quota_confirm_test.go` | the rules above, pinned |

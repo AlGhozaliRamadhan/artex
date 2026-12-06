@@ -1326,28 +1326,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		budget: meter,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
 	var err error
-	if hasChatMessage {
-		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
-	} else {
-		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
-	}
-	e.EndLLMCall(t.ID)
-	// model_error finish → a few extra reruns (retry after backoff). Retry only while
-	// the intent still belongs to this work and the task is not paused/killed/cancelled
-	// [and has not entered settlement]; otherwise yield to the matching branch (no retries during settlement, so backoff does not eat into other workers' graceful-settlement window).
-	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
-	for attempt := 1; attempt <= maxRetries &&
-		retryableWorkerModelError(reason, err) &&
-		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
-		log.Printf("[worker %s] task %s intent #%d finished with model_error, retrying after %v (%d/%d)",
-			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
-		if sleepCtx(workCtx, retryBackoff) {
-			break // cancelled during backoff (kill/pause) → handled by the branches below
-		}
+	execute := func() {
 		e.BeginLLMCall(t.ID)
 		if hasChatMessage {
 			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
@@ -1355,6 +1337,45 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
 		}
 		e.EndLLMCall(t.ID)
+	}
+	// model_error finish → a few extra reruns (retry after backoff). Retry only while
+	// the intent still belongs to this work and the task is not paused/killed/cancelled
+	// [and has not entered settlement]; otherwise yield to the matching branch (no retries during settlement, so backoff does not eat into other workers' graceful-settlement window).
+	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
+	runWithModelRetries := func() {
+		execute()
+		for attempt := 1; attempt <= maxRetries &&
+			retryableWorkerModelError(reason, err) &&
+			workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
+			log.Printf("[worker %s] task %s intent #%d finished with model_error, retrying after %v (%d/%d)",
+				name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
+			if sleepCtx(workCtx, retryBackoff) {
+				break // cancelled during backoff (kill/pause) → handled by the branches below
+			}
+			execute()
+		}
+	}
+	runWithModelRetries()
+	// A free-tier allowance verdict is a provider-wide window, not this intent's
+	// failure: hold the claim and retry the same intent after the window instead of
+	// parking it and letting the worker claim the next one. Parking here silently
+	// dropped the line of work that was mid-flight and walked every other intent
+	// into the same wall. The heartbeat keeps the claim alive across the wait; the
+	// retry resumes this intent's transcript. See quota_hold.go.
+	for attempt := 0; retryableQuotaHold(err) &&
+		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
+		wait := quotaHoldBackoff(attempt)
+		log.Printf("[worker %s] task %s intent #%d hit a free-tier 429; holding the intent and retrying in %v (attempt %d)",
+			name, t.ID, intent.ID, wait, attempt+1)
+		taskEmit(db.Activity{
+			Kind:    "text",
+			Summary: fmt.Sprintf("Provider free-tier 429; this intent stays claimed and resumes in %s (attempt %d)", wait.Round(time.Second), attempt+1),
+			Detail:  err.Error(),
+		})
+		if e.waitQuotaHold(workCtx, t, wait) {
+			break // cancelled during the wait (pause/kill/delete/shutdown/deadline)
+		}
+		runWithModelRetries()
 	}
 	stopHeartbeat() // no longer busy: the state writes below follow within the just-renewed claim
 	if meter != nil {
@@ -1500,8 +1521,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// untagged "blocked" would stay parked until the operator re-ran it by hand.
 		//
 		// The free-tier allowance verdict is a throughput window, not a period cap:
-		// the same request is served on replay seconds later, so it parks under the
-		// short-cooldown reason instead of waiting out the 10-minute quota cooldown.
+		// the same request is served on replay seconds later. runIntent normally
+		// holds the claim and retries the same intent instead of reaching this path
+		// (see quota_hold.go); if the hold was interrupted (pause/kill/deadline) the
+		// fallback still parks under the short-cooldown reason rather than the
+		// 10-minute quota cooldown.
 		reason := db.IntentBlockedLLMQuota
 		if agent.MayBeSpuriousQuotaVerdict(err.Error()) {
 			reason = db.IntentBlockedLLMThrottle

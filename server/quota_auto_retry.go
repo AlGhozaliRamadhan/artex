@@ -23,6 +23,13 @@ import (
 // sweeper stays because a genuine period cap still parks here, and nothing else
 // would ever reopen it.
 //
+// A free-tier 429 normally never reaches this sweeper: the worker holds its claim
+// and retries the same intent after the window (quota_hold.go), so the line of
+// work is not dropped and the frontier is not walked into the same wall. The
+// throttle branch below still matters when that hold was interrupted (pause,
+// kill, deadline) or when an explicit chain was exhausted, which keeps the
+// deterministic park path.
+//
 // The window is deliberately coarse and cheap: one reopen attempt per task per
 // interval, each attempt costing at most one planner round plus one worker call.
 // Nothing is persisted per intent — the cooldown lives in completed_at, which
