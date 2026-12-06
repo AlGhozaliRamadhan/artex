@@ -317,7 +317,10 @@ const (
 	// only routes the search backend) and the per-profile LLM proxy.
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
-	settingLLMRecord   = "llm_record"
+	// Smart wait line (worker admission): max workers admitted at once; others
+	// park and are reused later, highest priority first. 1 = strictly serial.
+	settingWorkLine  = "work_line"
+	settingLLMRecord = "llm_record"
 	// LLM failover (round-robin). Off by default — when on, an agent on the "globally
 	// active profile" switches to the next profile automatically when the current one is
 	// unavailable (out of credit/dead key/rate limit/service error).
@@ -402,6 +405,30 @@ func (m *Manager) SetWorkers(n int) error {
 		return fmt.Errorf("workers must be >0")
 	}
 	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
+}
+
+// WorkLineMax returns how many workers the smart wait line admits at once
+// (setting "work_line", default defaultWorkLineMax=1: strictly serial, others
+// parked and reused later; highest priority first). Values <=0 clamp to 1.
+func (m *Manager) WorkLineMax() int {
+	v, ok, err := m.pg.GetSetting(settingWorkLine)
+	if err != nil || !ok {
+		return defaultWorkLineMax
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 {
+		return defaultWorkLineMax
+	}
+	return n
+}
+
+// SetWorkLineMax persists the smart wait line's admitted-worker count.
+// Values <=0 are clamped to 1 (strictly one at a time).
+func (m *Manager) SetWorkLineMax(n int) error {
+	if n <= 0 {
+		n = defaultWorkLineMax
+	}
+	return m.pg.SetSetting(settingWorkLine, strconv.Itoa(n))
 }
 
 // Enrich returns the asset auto-completion engine (may be nil if init failed).

@@ -142,6 +142,12 @@ type Engine struct {
 	workMu sync.Mutex
 	work   map[int64]*workExecution
 
+	// workLine is the smart wait line for worker admission: instead of N workers
+	// all racing ahead at once and draining the provider's token allowance, only
+	// workLine.Max() are admitted at a time; others stay parked and are reused
+	// later, highest intent priority first (FIFO tiebreak). See workline.go.
+	workLine *WorkLine
+
 	// steerBox queues planner course-corrections for a running work (keyed by intent
 	// id). The worker's PreToolUse hook drains it before its next tool call and hands
 	// the message to the model (blocking that call) so it re-plans — no kill needed.
@@ -464,7 +470,7 @@ func NewEngine(m *Manager) *Engine {
 	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
-		runtimes: map[string]*taskRuntime{}}
+		runtimes: map[string]*taskRuntime{}, workLine: NewWorkLine(defaultWorkLineMax)}
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -850,6 +856,8 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
 	workers := e.m.Workers()
+	// Smart wait line: admit at most workLineMax workers at once, rest park; re-read per task start.
+	e.workLine.SetMax(e.m.WorkLineMax())
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -1192,7 +1200,23 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 // runWorkerStep claims one intent from the frontier and fully settles it via
 // runIntent. Returns false when nothing was claimable. The pool worker loop is its
 // only caller.
+//
+// Smart wait line: before touching the frontier the worker must be admitted by
+// e.workLine. Only workLine.Max() workers run at once; the rest park in line
+// (nothing is claimed yet, nothing is lost) and are released in order later -
+// highest intent priority first, FIFO tiebreak. When the line cancels us while
+// parked (task pause/shutdown) nothing has been claimed, so there is nothing to
+// roll back. Admission happens BEFORE claiming so a claimed intent is always
+// immediately running and registered for per-intent pause/cancel (ControlWork),
+// never claimed-but-waiting; intents already parked stay parked and are reused.
 func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker *agent.Worker) bool {
+	if e.workLine != nil {
+		release, err := e.workLine.Acquire(ctx, e.peekFrontierPriority(t))
+		if err != nil {
+			return false // cancelled while waiting in line; nothing claimed
+		}
+		defer release()
+	}
 	intent, token := e.claimNext(t, name)
 	if intent == nil {
 		return false
@@ -1200,6 +1224,20 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 	log.Printf("[worker %s] task %s claimed intent #%d", name, t.ID, intent.ID)
 	return e.runIntent(ctx, t, name, worker, intent, token, "", "")
 }
+
+// peekFrontierPriority returns the highest priority currently-open intent
+// without claiming it, used as the ordering hint when taking a place in the
+// smart wait line. 0 when nothing is open.
+func (e *Engine) peekFrontierPriority(t *Task) int {
+	fr, _ := t.Store.Frontier(1)
+	if len(fr) == 0 {
+		return 0
+	}
+	return fr[0].Priority
+}
+
+// WorkLineStats reports the smart wait line's current occupancy for observability.
+func (e *Engine) WorkLineStats() WorkLineStats { return e.workLine.Stats() }
 
 // intentWorkContext resolves the cached per-task exec context and returns a
 // per-intent child context with the rotated LLM profile pin attached (#85,

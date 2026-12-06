@@ -73,6 +73,14 @@ binary via `server/webui_embed.go` when built with `-tags embedui`.
 
 ## 4. Execution control
 
+- **Smart wait line (worker admission):** instead of N workers all racing ahead
+  and draining the token allowance, `Engine.workLine` admits at most `work_line`
+  workers at once; the rest stay parked (nothing claimed yet) and are reused
+  later, **highest intent priority first, FIFO tiebreak**; admission is before
+  claiming. `work_line` (setting, default 1 = serial; applies live) vs `workers`
+  (pool size, default 3). Orthogonal to, and layered with, task-level concurrency
+  (`reconcileConcurrency`), per-intent pause, and provider-quota parking. See
+  `docs/work-line.md`, `server/workline.go`.
 - **Per-task context:** pause/cancel/kill attach a named cause via
   `context.WithCancelCause` so the activity trace records who initiated a stop.
 - **Per-intent control:** the UI can pause/cancel one intent; `steerBox` queues a

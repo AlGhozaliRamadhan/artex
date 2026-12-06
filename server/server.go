@@ -3966,6 +3966,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"global_proxy_set":         s.m.GlobalProxy() != "",
 		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = use runtime detection)
 		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
+		"work_line":                s.m.WorkLineMax(),           // smart wait line: max workers admitted at once (default 1 = serial); rest park, highest priority first, reused later
+		"work_line_status":         s.engine.WorkLineStats(),    // live occupancy {max, running, waiting}
 		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (default off)
 		"task_concurrency_limit":   concLimit,                   // max simultaneously running tasks (default 5 when enabled)
 		// LLM failover pool. Default off; when on, agents on the global active profile automatically
@@ -4045,6 +4047,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		GlobalProxy      *string `json:"global_proxy"`       // global egress proxy (http/https/socks5); null = keep, "" = clear (direct)
 		PythonInterp     *string `json:"python_interpreter"` // python interpreter path for the custom script tool
 		Workers          *int    `json:"workers"`            // number of concurrent worker agents (>0); applies to tasks started afterwards
+		WorkLine         *int    `json:"work_line"`          // smart wait line: max workers admitted at once (>0); others park and are reused later, highest priority first; 1 = strictly serial
 		// task concurrency cap: max simultaneously "running" tasks. Off = unlimited; on, new tasks beyond the cap queue and start automatically as slots free up.
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -4205,6 +4208,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, err.Error())
 			return
 		}
+	}
+	if req.WorkLine != nil {
+		if err := s.m.SetWorkLineMax(*req.WorkLine); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		// Applies to running tasks immediately, not only to tasks started afterwards.
+		s.engine.workLine.SetMax(s.m.WorkLineMax())
 	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
 		// Partial PUT: fields not supplied fall back to current values, so changing one doesn't reset the other.
